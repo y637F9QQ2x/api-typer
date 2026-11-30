@@ -1,0 +1,117 @@
+"""API-name hashing: published test vectors, variations and the reverse index."""
+
+import binascii
+
+import pytest
+
+from api_typer.core.errors import LimitError, ParseError
+from api_typer.core.hashes import ALGORITHMS, HashIndex, HashSpec, compute_hash, module_hash, parse_hash_spec
+
+
+@pytest.mark.parametrize("algorithm,name,module,expected", [
+    # the classic shellcode ror13 (Skape, "Understanding Windows Shellcode")
+    ("ror13", "LoadLibraryA", None, 0xEC0E4E8E),
+    ("ror13", "GetProcAddress", None, 0x7C0DFCAA),
+    ("ror13", "VirtualAlloc", None, 0x91AFCA54),
+    ("ror13", "ExitProcess", None, 0x73E2D87E),
+    # Metasploit block_api (module hash + function hash)
+    ("ror13_module", "LoadLibraryA", "kernel32.dll", 0x0726774C),
+    ("ror13_module", "GetProcAddress", "kernel32.dll", 0x7802F749),
+    ("ror13_module", "ExitProcess", "kernel32.dll", 0x56A2B5F0),
+    ("ror13_module", "WinExec", "kernel32.dll", 0x876F8B31),
+    # FNV-1a reference vectors (http://www.isthe.com/chongo/tech/comp/fnv/)
+    ("fnv1a_32", "a", None, 0xE40C292C),
+    ("fnv1a_32", "foobar", None, 0xBF9CF968),
+    ("fnv1a_64", "a", None, 0xAF63DC4C8601EC8C),
+    ("fnv1a_64", "foobar", None, 0x85944171F73967E8),
+    ("fnv1_32", "a", None, 0x050C5D7E),
+    # djb2 of "a": 5381 * 33 + 97
+    ("djb2", "a", None, 5381 * 33 + 97),
+    ("djb2_xor", "a", None, (5381 * 33) ^ 97),
+    ("sdbm", "ab", None, 98 + (97 << 6) + (97 << 16) - 97),
+    # Jenkins one-at-a-time of "a" (computed from the published algorithm)
+    ("jenkins", "a", None, 0xCA2E9442),
+])
+def test_published_vectors(algorithm, name, module, expected):
+    assert compute_hash(HashSpec(algorithm), name, module) == expected
+
+
+def test_crc32_and_ror_variants():
+    assert compute_hash(HashSpec("crc32"), "LoadLibraryA") == binascii.crc32(b"LoadLibraryA")
+    plain, with_nul = compute_hash(HashSpec("ror13"), "Sleep"), compute_hash(HashSpec("ror13_nul"), "Sleep")
+    assert with_nul == ((plain >> 13) | (plain << 19)) & 0xFFFFFFFF  # one more rotation by the NUL
+    assert compute_hash(HashSpec("ror7"), "Sleep") != plain
+    assert set(ALGORITHMS) >= {"ror13", "ror13_nul", "ror13_module", "ror7", "crc32", "djb2", "djb2_xor", "sdbm",
+                               "fnv1_32", "fnv1a_32", "fnv1a_64", "jenkins"}
+
+
+def test_variations_case_wide_seed_xor():
+    base = HashSpec("djb2")
+    assert compute_hash(HashSpec("djb2", case="lower"), "SLEEP") == compute_hash(base, "sleep")
+    assert compute_hash(HashSpec("djb2", case="upper"), "sleep") == compute_hash(base, "SLEEP")
+    assert compute_hash(HashSpec("djb2", wide=True), "a") == (((5381 * 33) + 97) * 33) & 0xFFFFFFFF
+    assert compute_hash(HashSpec("djb2", seed=0), "a") == 97
+    assert compute_hash(HashSpec("djb2", xor=0xFF), "a") == (5381 * 33 + 97) ^ 0xFF
+    spec = HashSpec("crc32", case="lower", wide=True, seed=1, xor=2)
+    assert spec.describe() == "crc32, lower, utf16, seed 0x1, xor 0x2" and spec.bits == 32 and not spec.uses_module
+    assert HashSpec("fnv1a_64").mask == (1 << 64) - 1 and HashSpec("ror13_module").uses_module
+
+
+@pytest.mark.parametrize("kwargs", [dict(algorithm="md5"), dict(algorithm="ror13", case="title"),
+                                    dict(algorithm="ror13", wide=1), dict(algorithm="ror13", seed=-1),
+                                    dict(algorithm="ror13", xor=1 << 32), dict(algorithm="ror13", seed=True)])
+def test_spec_validation(kwargs):
+    with pytest.raises(ValueError):
+        HashSpec(**kwargs)
+
+
+def test_compute_and_module_hash_errors():
+    with pytest.raises(ValueError):
+        compute_hash(HashSpec("ror13"), "")
+    with pytest.raises(ValueError, match="needs a module"):
+        compute_hash(HashSpec("ror13_module"), "Sleep")
+    with pytest.raises(ValueError):
+        module_hash(HashSpec("ror13"), "")
+    assert module_hash(HashSpec("ror13", xor=1), "kernel32.dll") == compute_hash(HashSpec("ror13", xor=1),
+                                                                                  "kernel32.dll")
+
+
+def test_hash_index_lookups():
+    spec = HashSpec("ror13")
+    index = HashIndex(spec, {"kernel32.dll": ["LoadLibraryA", "Sleep", "Sleep", ""], "user32.dll": ["MessageBoxA"],
+                             "kernelbase.dll": ["Sleep"], 5: ["x"], "": ["y"]})  # type: ignore[dict-item]
+    assert index.lookup(0xEC0E4E8E) == [("kernel32.dll", "LoadLibraryA")]
+    sleep = compute_hash(spec, "Sleep")
+    assert sorted(index.lookup(sleep)) == [("kernel32.dll", "Sleep"), ("kernelbase.dll", "Sleep")]
+    assert index.lookup(sleep, ["KERNELBASE"]) == [("kernelbase.dll", "Sleep")]
+    assert index.lookup(sleep | (1 << 40)) == index.lookup(sleep)  # sign-extended 64-bit constants match
+    assert index.lookup(True) == [] and index.lookup_module("x") == []  # type: ignore[arg-type]
+    assert index.lookup_module(module_hash(spec, "USER32.DLL")) == ["user32.dll"]
+    assert index.names() == {"LoadLibraryA", "Sleep", "MessageBoxA"} and len(index) == 4
+    with pytest.raises(TypeError):
+        HashIndex("ror13", {})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        HashIndex(spec, [])  # type: ignore[arg-type]
+
+
+def test_hash_index_limits(monkeypatch):
+    import api_typer.core.hashes as module
+
+    monkeypatch.setattr(module, "MAX_NAMES", 2)
+    with pytest.raises(LimitError):
+        HashIndex(HashSpec("ror13"), {"a.dll": ["A", "B", "C"]})
+    monkeypatch.setattr(module, "MAX_MATCHES", 1)
+    monkeypatch.setattr(module, "MAX_NAMES", 100)
+    clash = HashIndex(HashSpec("crc32", xor=0), {"a.dll": ["X"], "b.dll": ["X"]})
+    assert len(clash.lookup(compute_hash(HashSpec("crc32"), "X"))) == 1
+
+
+def test_parse_hash_spec():
+    spec = parse_hash_spec(" ROR13 ", case="Upper", seed="0x10", xor="255")
+    assert spec == HashSpec("ror13", "upper", False, 0x10, 255)
+    assert parse_hash_spec("crc32").xor == 0
+    for bad in (dict(algorithm="nope"), dict(algorithm="ror13", seed="x"), dict(algorithm="ror13", xor="1" * 30),
+                dict(algorithm="ror13", case="odd")):
+        algorithm = bad.pop("algorithm")
+        with pytest.raises(ParseError):
+            parse_hash_spec(algorithm, **bad)
