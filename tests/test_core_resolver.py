@@ -42,6 +42,10 @@ def engine(blob, **kw):
     return ResolutionEngine(blob.image(), **kw)
 
 
+#: Synthetic ordinal tables (made-up modules and names; the plugin bundles no ordinal tables).
+ORDINALS = {"demo32": {23: "DemoSocket", 115: "DemoStartup"}, "other32": {10: "OtherTen"}}
+
+
 def one(result: ResolutionResult, site: int) -> ResolvedAPI:
     return result.by_call_site()[site]
 
@@ -148,14 +152,15 @@ def test_ldr_functions_with_reused_counted_strings(blob):
 
 
 def test_ldr_get_procedure_address_by_ordinal(blob):
-    ws2 = blob.counted("ws2_32.dll", wide=True)
+    demo = blob.counted("demo32.dll", wide=True)
     calls = [
-        call(0x401000, "LdrLoadDll", Value.const(0), Value.const(0), Value.const(ws2), Value.const(0x409000)),
+        call(0x401000, "LdrLoadDll", Value.const(0), Value.const(0), Value.const(demo), Value.const(0x409000)),
         call(0x401010, "LdrGetProcedureAddress", Value.load(0x409000), Value.const(0), Value.const(115),
              Value.const(0x409100)),
     ]
-    item = one(engine(blob).resolve(calls), 0x401010)
-    assert (item.name, item.module, item.ordinal, item.dest) == ("WSAStartup", "ws2_32", 115, Dest.global_(0x409100))
+    item = one(engine(blob, ordinal_tables=ORDINALS).resolve(calls), 0x401010)
+    assert (item.name, item.module, item.ordinal, item.dest) == ("DemoStartup", "demo32", 115,
+                                                                Dest.global_(0x409100))
     assert item.confidence == pytest.approx(0.9) and "by ordinal 115" in item.notes
 
 
@@ -192,17 +197,26 @@ def test_global_counted_string_filled_by_rtl_init(blob):
 
 def test_getprocaddress_ordinals(blob):
     calls = [
-        call(0x401000, "GetProcAddress", Value.string("WS2_32.dll"), Value.const(115)),
-        call(0x401010, "GetProcAddress", Value.string("ws2_32"), Value.const(4000)),
+        call(0x401000, "GetProcAddress", Value.string("DEMO32.dll"), Value.const(115)),
+        call(0x401010, "GetProcAddress", Value.string("demo32"), Value.const(4000)),
         call(0x401020, "GetProcAddress", Value.unknown(), Value.const(7)),
-        call(0x401030, "GetProcAddress", Value.string("wsock32"), Value.const(10)),
+        call(0x401030, "GetProcAddress", Value.string("other32"), Value.const(10)),
     ]
-    result = ResolutionEngine(None).resolve(calls)
-    assert (one(result, 0x401000).name, one(result, 0x401000).confidence) == ("WSAStartup", 0.9)
+    result = ResolutionEngine(None, ordinal_tables=ORDINALS).resolve(calls)
+    assert (one(result, 0x401000).name, one(result, 0x401000).confidence) == ("DemoStartup", 0.9)
     unnamed = one(result, 0x401010)
-    assert (unnamed.name, unnamed.ordinal, unnamed.confidence) == ("Ordinal_ws2_32_4000", 4000, 0.5)
+    assert (unnamed.name, unnamed.ordinal, unnamed.confidence) == ("Ordinal_demo32_4000", 4000, 0.5)
     assert one(result, 0x401020).name == "Ordinal_7" and one(result, 0x401020).confidence == pytest.approx(0.45)
-    assert one(result, 0x401030).name == "inet_addr"
+    assert one(result, 0x401030).name == "OtherTen"  # each module has its own table
+
+
+def test_no_ordinal_names_are_built_in():
+    # no ordinal tables are bundled: without supplied tables every ordinal gets a placeholder
+    calls = [call(0x401000, "GetProcAddress", Value.string("WS2_32.dll"), Value.const(115)),
+             call(0x401010, "GetProcAddress", Value.string("oleaut32"), Value.const(2))]
+    result = ResolutionEngine(None).resolve(calls)
+    assert (one(result, 0x401000).name, one(result, 0x401000).confidence) == ("Ordinal_ws2_32_115", 0.5)
+    assert one(result, 0x401010).name == "Ordinal_oleaut32_2"
 
 
 def test_ordinal_tables_from_the_caller_take_precedence():
@@ -234,15 +248,15 @@ def test_names_loaded_from_initialised_pointers(blob):
     calls = [
         call(0x401000, "GetProcAddress", Value.string("kernel32"), Value.load(slot)),
         call(0x401010, "GetProcAddress", Value.string("kernel32"), Value.load(null_slot)),
-        call(0x401020, "GetProcAddress", Value.string("ws2_32"), Value.load(ordinal_slot)),
+        call(0x401020, "GetProcAddress", Value.string("demo32"), Value.load(ordinal_slot)),
         call(0x401030, "GetProcAddress", Value.string("kernel32"), Value.load(0x7FFF0000)),
         call(0x401040, "GetProcAddress", Value.string("kernel32"), Value.load(blob.pointer(0x7FFF0000))),
     ]
-    result = engine(blob).resolve(calls)
+    result = engine(blob, ordinal_tables=ORDINALS).resolve(calls)
     loaded = one(result, 0x401000)
     assert loaded.name == "CreateThread" and loaded.confidence == LOADED_NAME_FACTOR
     assert f"name pointer loaded from [{slot:#x}]" in loaded.notes
-    assert one(result, 0x401020).name == "socket"
+    assert one(result, 0x401020).name == "DemoSocket"
     reasons = {item.call_site: item.reason for item in result.unresolved}
     assert "NULL in the file" in reasons[0x401010]
     assert "cannot read the name pointer" in reasons[0x401030]
@@ -467,13 +481,13 @@ def test_struct_name_wrapper_and_tailcall_thunk(blob):
 
 def test_ordinal_parameter_wrapper(blob):
     calls = [
-        call(0x402010, "LdrGetProcedureAddress", Value.string("ws2_32"), Value.const(0), Value.param(0),
+        call(0x402010, "LdrGetProcedureAddress", Value.string("demo32"), Value.const(0), Value.param(0),
              Value.param(1), function=WRAP),
         call(0x401010, "", Value.const(23), Value.const(0x409000), target=WRAP),
     ]
-    result = engine(blob).resolve(calls)
+    result = engine(blob, ordinal_tables=ORDINALS).resolve(calls)
     assert dict(result.wrappers[0].param_mapping) == {"ordinal": 0, "out": 1}
-    assert one(result, 0x401010).name == "socket"
+    assert one(result, 0x401010).name == "DemoSocket"
 
 
 def test_recursive_functions_do_not_wrap_themselves(blob):

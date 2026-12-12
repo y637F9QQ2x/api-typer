@@ -1,6 +1,8 @@
 """Resolution engine: control flow, stack objects, fields, table loops, hashes, pseudo-handles, stubs, copies."""
 
+import random
 import struct
+import time
 
 import pytest
 
@@ -23,6 +25,8 @@ from api_typer.core.resolver import (
     UNKNOWN_MODULE_FACTOR,
     WRAPPER_FACTOR,
     ResolutionEngine,
+    _Cfg,
+    _Write,
 )
 from api_typer.core.specs import parse_extra_resolvers
 from synth import Blob
@@ -111,6 +115,112 @@ def test_large_graphs_fall_back_to_address_order(blob, monkeypatch):
     monkeypatch.setattr(module, "MAX_CFG_BLOCKS", 2)
     calls = branch_calls(blob, "kernel32.dll", "kernelbase.dll")
     assert one(engine(blob).resolve(calls, [DIAMOND]), 0x401030).module == "kernelbase"
+
+
+def backward_chain(blocks):
+    """Block 0 jumps to the last block, which falls through block by block down to block 1: a graph laid out
+    against the flow (as in obfuscated code), the worst case of a round-robin fixpoint in block order."""
+    successors = {0: (blocks - 1,), 1: ()}
+    for block in range(2, blocks):
+        successors[block] = (block - 1,)
+    return FunctionFacts(MAIN, dict(sorted(successors.items())))
+
+
+def chain_calls(blob, blocks, step):
+    """A handle written in the last block (kernel32) and in the middle one (ntdll), and the resolver calls in
+    every ``step``-th block with the module each one sees: kernel32 before the middle block, ntdll after it."""
+    k32, ntdll, alloc = blob.wstr("kernel32.dll"), blob.wstr("ntdll.dll"), blob.cstr("VirtualAlloc")
+    middle = blocks // 2
+    flow = {0: 0}
+    flow.update({block: rank for rank, block in enumerate(range(blocks - 1, 0, -1), start=1)})
+
+    def site(block):
+        return 0x500000 + 0x10 * block
+
+    calls = [call(site(block), "GetModuleHandleExW", Value.const(0), Value.const(name), Value.addr_of("h"),
+                  block=block, order=10 * flow[block]) for block, name in ((blocks - 1, k32), (middle, ntdll))]
+    expected = {}
+    for block in range(1, blocks - 1, step):
+        if block != middle:
+            expected[site(block)] = "kernel32" if block > middle else "ntdll"
+            calls.append(call(site(block), "GetProcAddress", Value.local("h"), Value.const(alloc), block=block,
+                              order=10 * flow[block]))
+    return calls, expected
+
+
+def test_reaching_definitions_on_a_long_backward_chain(blob):
+    blocks = 2000
+    calls, expected = chain_calls(blob, blocks, 50)
+    started = time.perf_counter()
+    result = engine(blob).resolve(calls, [backward_chain(blocks)])
+    assert time.perf_counter() - started < 30  # a regression guard: the round-robin fixpoint was quadratic
+    assert {site: one(result, site).module for site in expected} == expected
+    # address order (no control flow) would see only the ntdll write, and only after it
+    assert any(module == "kernel32" for module in expected.values())
+
+
+def test_reaching_definitions_fall_back_to_address_order_beyond_their_budget(blob, monkeypatch):
+    import api_typer.core.resolver as module
+
+    calls = branch_calls(blob, "kernel32.dll", "kernelbase.dll")
+    assert one(engine(blob).resolve(calls, [DIAMOND]), 0x401030).module is None  # both writes reach the call
+    chain, expected = chain_calls(blob, 30, 1)
+    assert {site: one(engine(blob).resolve(chain, [backward_chain(30)]), site).module
+            for site in expected} == expected
+    with monkeypatch.context() as patched:
+        patched.setattr(module, "MAX_REACHING_CACHE_BLOCKS", 1)  # the cache is emptied before every answer
+        assert {site: one(engine(blob).resolve(chain, [backward_chain(30)]), site).module
+                for site in expected} == expected
+    monkeypatch.setattr(module, "REACHING_VISITS_PER_BLOCK", 0)
+    assert one(engine(blob).resolve(calls, [DIAMOND]), 0x401030).module == "kernelbase"  # the last in address order
+    monkeypatch.setattr(module, "REACHING_VISITS_PER_BLOCK", 1)  # the chain needs a second pass: over budget
+    fallback = engine(blob).resolve(chain, [backward_chain(30)])
+    late = [site for site, name in expected.items() if name == "kernel32"]
+    assert late and all(one(fallback, site).module == "ntdll" for site in late)
+
+
+def old_reaching_into(cfg, writes, target):
+    """The round-robin fixpoint of earlier builds (block order, recomputed per target): the oracle."""
+    last = {}
+    for index, write in enumerate(writes):
+        current = last.get(write.block)
+        if current is None or write.order > writes[current].order:
+            last[write.block] = index
+    out = {block: frozenset({last[block]}) if block in last else frozenset() for block in cfg.blocks}
+    changed = True
+    rounds = 0
+    while changed and rounds <= len(cfg.blocks) + 2:
+        changed = False
+        rounds += 1
+        for block in cfg.order:
+            if block in last:
+                continue
+            incoming = frozenset().union(*(out[pred] for pred in cfg.preds[block])) if cfg.preds[block] \
+                else frozenset()
+            if incoming != out[block]:
+                out[block] = incoming
+                changed = True
+    preds = cfg.preds[target]
+    return frozenset().union(*(out[pred] for pred in preds)) if preds else frozenset()
+
+
+def test_reaching_definitions_match_the_round_robin_fixpoint():
+    rng = random.Random(20261211)
+    for _ in range(2000):
+        count = rng.randint(1, 10)
+        layout = list(range(count))
+        rng.shuffle(layout)  # the entry block is the first one listed; loops and unreachable blocks happen
+        successors = {block: tuple(rng.sample(range(count), rng.randint(0, min(3, count)))) for block in layout}
+        cfg = _Cfg(FunctionFacts(MAIN, [(block, successors[block]) for block in layout]))
+        assert sorted(cfg.rpo) == sorted(cfg.blocks)
+        writes = [_Write(0x1000 + index, rng.randrange(count), rng.randrange(8), None)
+                  for index in range(rng.randint(1, 4))]
+        out = ResolutionEngine._reaching_out(cfg, writes)
+        assert out is not None
+        for target in range(count):
+            preds = cfg.preds[target]
+            incoming = frozenset().union(*(out[pred] for pred in preds)) if preds else frozenset()
+            assert incoming == old_reaching_into(cfg, writes, target), (layout, successors, writes, target)
 
 
 def test_counted_strings_filled_on_different_paths(blob):
@@ -418,6 +528,19 @@ def test_hash_wrapper_and_missing_export_names(blob):
     assert "no export names are known" in bare.unresolved[0].reason
 
 
+def test_hash_module_filter_matches_versioned_shared_objects(blob):
+    specs, errors = parse_extra_resolvers(["name=by_handle, role=hash, hash=2, module=1, algo=ror13"])
+    assert not errors
+    exports = {"libc.so.6": ["open", "close"], "libfoo.so.1": ["open"]}  # "open" in two libraries
+    libc = blob.cstr("libc.so.6")
+    eng = engine(blob, extra_specs=specs, export_names=exports, platform="linux")
+    calls = [call(0x401000, "dlopen", Value.const(libc), Value.const(2), dest=Dest.local("h")),
+             call(0x401010, "by_handle", Value.call(0x401000), Value.const(compute_hash(HashSpec("ror13"), "open")))]
+    item = one(eng.resolve(calls), 0x401010)
+    assert (item.name, item.module) == ("open", "libc")  # the traced module picks libc.so.6's export
+    assert not any("not exported by" in note for note in item.notes)
+
+
 # --------------------------------------------------------------------------- pseudo-handles
 
 
@@ -502,6 +625,26 @@ def test_lazy_binding_stub(blob):
     result = engine(blob).resolve(calls)
     assert [(stub.addr, stub.api, stub.module, stub.call_site) for stub in result.stubs] == [
         (STUB, "Sleep", "kernel32", 0x406010)]
+
+
+def test_stub_detection_scales_with_the_number_of_calls(blob):
+    """2000 functions with one resolution each (half of them stubs) among 100k unrelated calls: the stub search
+    looks at each function's own indirect calls only (it used to scan every call of the run per function)."""
+    sleep = blob.cstr("Sleep")
+    calls = []
+    for number in range(2000):
+        function, slot = 0x600000 + 0x100 * number, 0x900000 + 8 * number
+        calls.append(call(function + 0x10, "GetProcAddress", Value.string("kernel32"), Value.const(sleep),
+                          dest=Dest.global_(slot), function=function))
+        forwarded = Value.param(0) if number % 2 == 0 else Value.const(5)  # odd ones do not forward: no stub
+        calls.append(call(function + 0x20, "", forwarded, target_value=Value.load(slot), dest=Dest.returned(),
+                          function=function))
+    calls += [call(0x2000000 + 0x10 * number, "", Value.const(number), function=OTHER) for number in range(100_000)]
+    started = time.perf_counter()
+    result = engine(blob).resolve(calls)
+    assert time.perf_counter() - started < 30  # a regression guard: this was functions x calls
+    assert [stub.addr for stub in result.stubs] == [0x600000 + 0x100 * number for number in range(0, 2000, 2)]
+    assert all(stub.call_site == stub.addr + 0x10 and stub.api == "Sleep" for stub in result.stubs)
 
 
 def test_call_targets_through_a_reused_local(blob):
@@ -595,6 +738,17 @@ def test_own_exports_and_address_bound_resolvers(blob):
     assert (item.name, item.module, item.notes[-1]) == ("MyExport", None, "by ordinal 7")
     assert one(result, 0x401020).name == "Ordinal_8"
     assert one(result, 0x401030).resolver == "sub_405000"
+
+
+def test_two_address_bound_resolvers_with_the_same_name(blob):
+    specs, errors = parse_extra_resolvers(["name=resolve, addr=0x405000, arg=1", "name=resolve, addr=0x406000, arg=1"])
+    assert not errors
+    sleep, beep = blob.cstr("Sleep"), blob.cstr("Beep")
+    calls = [call(0x401010, "", Value.const(sleep), target=0x405000),  # both functions renamed since
+             call(0x401020, "", Value.const(beep), target=0x406000)]
+    result = engine(blob, extra_specs=specs).resolve(calls)
+    assert (one(result, 0x401010).name, one(result, 0x401020).name) == ("Sleep", "Beep")
+    assert {one(result, site).resolver for site in (0x401010, 0x401020)} == {"resolve"}
 
 
 def test_facts_validation(blob):

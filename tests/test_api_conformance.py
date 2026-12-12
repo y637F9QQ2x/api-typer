@@ -5,9 +5,17 @@ Binary Ninja at API revision 775c3b5eed8598217b20e1087afe7aa092a9b4b1; a
 parameter followed by ``=`` has a default.  If the plugin calls the fake with
 an argument list that the real function would reject, these tests or the
 adapter tests fail.
+
+The snapshot itself is compared with the Python sources of a local Binary
+Ninja installation when one is found (``BN_PYTHON_DIR`` names its ``python``
+directory, otherwise the usual install locations are tried); the real
+``binaryninja`` package is parsed with ``ast``, never imported.  Without an
+installation (as on CI) that comparison is skipped.
 """
 
+import ast
 import inspect
+import os
 
 import binaryninja as bn
 import pytest
@@ -101,9 +109,11 @@ REAL_SIGNATURES = {
     "Type.char": ["alternate_name="],
     "Type.wide_char": ["width", "alternate_name="],
     "Type.function": ["ret=", "params=", "calling_convention=", "variable_arguments=", "stack_adjust="],
+    # used since the dialogs of the background commands are shown on the main thread
+    "execute_on_main_thread_and_wait": ["func"],
 }
 
-# Values copied from the real enums.py at the same revision.
+# Values as in the real enums.py at the same revision (interface facts; Vector35 binaryninja-api, MIT).
 REAL_ENUM_VALUES = {
     "SymbolType": {"FunctionSymbol": 0, "ImportAddressSymbol": 1, "ImportedFunctionSymbol": 2, "DataSymbol": 3,
                    "ImportedDataSymbol": 4, "ExternalSymbol": 5, "LibraryFunctionSymbol": 6,
@@ -191,3 +201,80 @@ def test_fake_pointer_needs_an_architecture_or_width_like_the_real_api():
     with pytest.raises(ValueError):
         bn.Type.pointer(None, bn.Type.void())
     assert len(bn.Type.pointer(None, bn.Type.void(), width=4)) == 4
+
+
+# --------------------------------------------------------------------------- the snapshot against a local install
+
+
+def _python_dirs():
+    configured = os.environ.get("BN_PYTHON_DIR")
+    if configured:  # an explicit setting is the only candidate
+        yield configured
+        return
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        yield os.path.join(local, "Programs", "Vector35", "BinaryNinja", "python")
+    program_files = os.environ.get("ProgramFiles")
+    if program_files:
+        yield os.path.join(program_files, "Vector35", "BinaryNinja", "python")
+    yield "/Applications/Binary Ninja.app/Contents/Resources/python"
+    yield os.path.expanduser("~/binaryninja/python")
+    yield "/opt/binaryninja/python"
+
+
+def _real_package():
+    for base in _python_dirs():
+        package = os.path.join(base, "binaryninja")
+        if os.path.isfile(os.path.join(package, "__init__.py")) and os.path.isfile(os.path.join(package, "enums.py")):
+            return package
+    return None
+
+
+def _real_definitions(package):
+    """``"name"`` / ``"Class.method"`` -> the function definitions of the real package's top-level modules."""
+    found = {}
+    for name in sorted(os.listdir(package)):
+        if not name.endswith(".py"):
+            continue
+        with open(os.path.join(package, name), encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename=name)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                found.setdefault(node.name, []).append(node)
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef):
+                        found.setdefault(f"{node.name}.{item.name}", []).append(item)
+    return found
+
+
+def _real_parameters(func):
+    """The parameter list in the notation of ``REAL_SIGNATURES`` (``=``: a default, ``*``: keyword-only)."""
+    args = func.args
+    positional = args.posonlyargs + args.args
+    defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    params = [arg.arg + ("=" if default is not None else "") for arg, default in zip(positional, defaults)]
+    params += ["*" + arg.arg + ("=" if default is not None else "")
+               for arg, default in zip(args.kwonlyargs, args.kw_defaults)]
+    return params
+
+
+def test_real_api_matches_the_snapshot():
+    package = _real_package()
+    if package is None:
+        pytest.skip("no local Binary Ninja (set BN_PYTHON_DIR)")
+    definitions = _real_definitions(package)
+    for path, expected in sorted(REAL_SIGNATURES.items()):
+        found = definitions.get(path)
+        assert found, f"{path} does not exist in the Binary Ninja API at {package}"
+        for func in found:
+            assert _real_parameters(func) == expected, path
+    with open(os.path.join(package, "enums.py"), encoding="utf-8") as handle:
+        enums = {node.name: node for node in ast.parse(handle.read()).body if isinstance(node, ast.ClassDef)}
+    for enum_name, members in sorted(REAL_ENUM_VALUES.items()):
+        assert enum_name in enums, enum_name
+        values = {item.targets[0].id: item.value.value for item in enums[enum_name].body
+                  if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name)
+                  and isinstance(item.value, ast.Constant)}
+        for member, value in members.items():
+            assert values.get(member) == value, f"{enum_name}.{member}"

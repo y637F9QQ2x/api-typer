@@ -427,7 +427,8 @@ class MemoryImage:
         return self._size
 
     def contains(self, address: int, size: int = 1) -> bool:
-        if not _is_int(address) or not _is_int(size) or size < 0 or address < 0 or size > MAX_READ:
+        if not _is_int(address) or not _is_int(size) or size < 0 or address < 0 or address > MAX_ADDRESS or \
+                size > MAX_READ:
             return False
         return len(self.read(address, size)) == size
 

@@ -1,6 +1,7 @@
 """Applying results: structures on objects, call types, stubs, wrappers, tags, outcomes, removal, manual names."""
 
 import json
+import time
 
 import binaryninja as bn
 
@@ -9,6 +10,7 @@ from api_typer.core.models import NOTE_SHARED_DEST, CallTarget, Dest, ResolvedAP
     WrapperFunc
 from api_typer.core.resolver import ResolutionResult
 from api_typer.core.serialize import ResultDocument
+from api_typer.core.struct_builder import detect_pointer_table
 from test_adapter import basic_pe
 from views import FakePE
 
@@ -62,6 +64,42 @@ def test_one_object_filled_by_two_init_functions_gets_one_applied_structure():
     types_only = adapter.apply_results(pe.bv, analysis.result, analysis.tables, adapter.ApplyOptions(),
                                        analysis.registry)
     assert types_only.outcomes[(pe.at(0x3010), -1)] == f"comment only (member NtClose of the structure {struct_name})"
+
+
+def test_field_outcomes_when_a_call_site_belongs_to_two_tables():
+    pe = FakePE()
+    site = pe.at(0x1010)
+    items = (ResolvedAPI(site, "Sleep", "kernel32", 1.0, Dest.field(Value.call(pe.at(0x1000)), 8), index=0),
+             ResolvedAPI(site, "Beep", "kernel32", 1.0, Dest.field(Value.call(pe.at(0x1004)), 8), index=1),
+             ResolvedAPI(pe.at(0x1020), "NtClose", "ntdll", 1.0, Dest.field(Value.call(pe.at(0x1004)), 0)))
+    tables = detect_pointer_table(items, pointer_size=8, min_field_entries=1)
+    owners = [table for table in tables if site in [entry.call_site for entry in table.entries]]
+    assert len(owners) == 2  # one table per object; the loop's call site is in both
+    summary = adapter.apply_results(pe.bv, ResolutionResult(items), tables, adapter.ApplyOptions(tags=False))
+    first = owners[0]
+    member = dict(zip((entry.call_site for entry in first.entries), first.member_names()))[site]
+    # both entries of the call site are labelled by the first table that lists it, as before
+    expected = f"comment only (member {member} of the structure {first.default_name})"
+    assert summary.outcomes[items[0].key] == summary.outcomes[items[1].key] == expected
+    other = owners[1]
+    other_member = dict(zip((entry.call_site for entry in other.entries), other.member_names()))[pe.at(0x1020)]
+    assert summary.outcomes[items[2].key] == \
+        f"comment only (member {other_member} of the structure {other.default_name})"
+
+
+def test_many_field_tables_are_labelled_in_linear_time():
+    pe = FakePE()
+    count = 5000
+    items = tuple(ResolvedAPI(0x700000 + 0x10 * index, "Sleep", "kernel32", 1.0,
+                              Dest.field(Value.call(0x500000 + 0x10 * index), 8)) for index in range(count))
+    tables = detect_pointer_table(items, pointer_size=8, min_field_entries=1)
+    assert len(tables) == count
+    started = time.perf_counter()
+    summary = adapter.apply_results(pe.bv, ResolutionResult(items), tables,
+                                    adapter.ApplyOptions(tags=False, comments=False))
+    assert time.perf_counter() - started < 30  # a regression guard: every table rescanned every resolution
+    assert summary.structs_defined == count
+    assert all(summary.outcomes[item.key].startswith("comment only (member ") for item in items)
 
 
 def test_stack_object_typed_as_the_structure_itself():
@@ -151,6 +189,30 @@ def test_wrapper_names_and_unique_function_names():
     pe.function(0x2000, "Sleep_stub")
     assert adapter._unique_function_name(pe.bv, "Sleep_stub", pe.at(0x3000)) == "Sleep_stub_2"
     assert adapter._unique_function_name(pe.bv, "Sleep_stub", pe.at(0x2000)) == "Sleep_stub"
+
+
+def test_many_wrappers_with_the_same_name_are_renamed_with_few_lookups(monkeypatch):
+    pe = FakePE()
+    count = 300
+    functions = [pe.function(0x10000 + 0x10 * index, params=["arg1"]) for index in range(count)]
+    wrappers = tuple(WrapperFunc(func.start, "GetProcAddress", {"name": 0}) for func in functions)
+    result = ResolutionResult(wrappers=wrappers)
+    real = pe.bv.get_functions_by_name
+    lookups = []
+
+    def counted(name, plat=None, ordered_filter=None):
+        lookups.append(name)
+        return real(name, plat, ordered_filter)
+
+    monkeypatch.setattr(pe.bv, "get_functions_by_name", counted)
+    summary = adapter.apply_results(pe.bv, result)
+    names = ["GetProcAddress_wrapper"] + [f"GetProcAddress_wrapper_{suffix}" for suffix in range(2, count + 1)]
+    assert [func.name for func in functions] == names and summary.wrappers_renamed == count
+    assert len(lookups) <= 2 * count  # one query per new name instead of one per candidate (count**2 / 2)
+    lookups.clear()
+    again = adapter.apply_results(pe.bv, result)  # a re-run keeps every name
+    assert [func.name for func in functions] == names and again.wrappers_renamed == count
+    assert len(lookups) <= 2 * count
 
 
 def test_tags_unresolved_comments_and_outcomes():

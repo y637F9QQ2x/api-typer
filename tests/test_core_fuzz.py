@@ -3,10 +3,13 @@
 import json
 import random
 import string
+import time
 
 import pytest
 
+from api_typer.core import serialize
 from api_typer.core.errors import ParseError
+from api_typer.core.hashes import ALGORITHMS, HashSpec, parse_hash_spec
 from api_typer.core.fuzzy_rank import rank_api_matches, score_match
 from api_typer.core.models import (
     MAX_PARAMS,
@@ -26,18 +29,26 @@ from api_typer.core.normalizer import (
     split_qualified_name,
     undecorate,
 )
-from api_typer.core.ordinals import parse_ordinal_table
+from api_typer.core.ordinals import parse_ordinal_file, parse_ordinal_table
 from api_typer.core.reader import (
+    CFSTRING_UTF16_FLAGS,
     ByteReader,
     MemoryImage,
     read_c_string,
+    read_cfstring,
     read_counted_string,
     read_pointer,
     read_wide_string,
 )
 from api_typer.core.resolver import EngineLimits, ResolutionEngine
-from api_typer.core.serialize import dumps, loads
-from api_typer.core.specs import BUILTIN_SPECS, parse_extra_resolver, parse_extra_resolvers
+from api_typer.core.serialize import dumps, loads, parse_json
+from api_typer.core.specs import (
+    BUILTIN_SPECS,
+    ResolverSpec,
+    format_extra_resolver,
+    parse_extra_resolver,
+    parse_extra_resolvers,
+)
 from api_typer.core.struct_builder import detect_pointer_table
 
 ITERATIONS = 2000
@@ -392,6 +403,153 @@ def test_fuzz_fuzzy_ranking():
             assert name in candidates
             if query.strip():
                 assert score_match(query, name) == score
+
+
+def _flipped(rng: random.Random, data: bytes) -> bytes:
+    """``data`` with a few bit flips and, sometimes, truncated."""
+    raw = bytearray(data)
+    for _ in range(rng.randrange(0, 3)):
+        if raw:
+            raw[rng.randrange(len(raw))] ^= 1 << rng.randrange(8)
+    if raw and rng.random() < 0.2:
+        del raw[rng.randrange(len(raw)):]
+    return bytes(raw)
+
+
+def test_fuzz_cfstring_records():
+    rng = random.Random(SEED)
+    decoded = 0
+    for _ in range(ITERATIONS):
+        pointer_size, big = rng.choice((4, 8)), rng.random() < 0.3
+        order = "big" if big else "little"
+        top = (1 << (8 * pointer_size)) - 1
+        chars = random_bytes(rng, 0, 40)
+        flags = rng.choice((CFSTRING_UTF16_FLAGS, 0x7C8, 0x7D0 | 0x10000, rng.randrange(1 << 32)))
+        length = rng.choice((len(chars), len(chars), len(chars) // 2, rng.randrange(0, 64), top, 0x10000))  # inflated
+        data = 0x100 if rng.random() < 0.6 else rng.choice((0, 0x100 + rng.randrange(-8, 64), top))
+        record = (rng.randrange(top + 1).to_bytes(pointer_size, order) + flags.to_bytes(4, order).ljust(pointer_size,
+                  b"\0") + data.to_bytes(pointer_size, order) + length.to_bytes(pointer_size, order))
+        if rng.random() < 0.5:
+            record = _flipped(rng, record)
+        image = MemoryImage([(0, record), (0x100, chars)])
+        address = 0 if rng.random() < 0.8 else rng.choice((1, 0xF0))
+        try:
+            text = read_cfstring(image, address, pointer_size=pointer_size, big_endian=big,
+                                 max_bytes=rng.choice((0, 16, 4096, 4096)))
+        except ParseError:
+            continue
+        assert isinstance(text, str) and len(text) <= 4096
+        decoded += 1
+    assert decoded > ITERATIONS // 20
+
+
+def test_fuzz_ordinal_files():
+    rng = random.Random(SEED)
+    valid = json.dumps({"MFC42.DLL": {"1576": "AfxWinMain", "2": "Second"}, "msvbvm60.dll": {"100": "ThunRTMain"},
+                        "C:\\\\Windows\\\\x.dll": {"7": "Seven"}})
+    parsed = 0
+    for _ in range(ITERATIONS):
+        roll = rng.random()
+        if roll < 0.5:
+            candidate = mutate(rng, valid)
+        elif roll < 0.7:
+            candidate = json.dumps({random_name(rng)[:20] or "m": {str(rng.choice((0, 1, 0xFFFF, 0x10000, -1,
+                                                                                 1 << 70))): random_name(rng)}})
+        elif roll < 0.85:
+            candidate = json.dumps({"a.dll": {"1": {"nested": [1, [2, {"3": "x"}]]}}, "b.dll": [1, 2]})
+        else:
+            candidate = valid[:rng.randrange(len(valid))]
+        data = candidate.encode("utf-8", "surrogatepass") if rng.random() < 0.5 else candidate
+        try:
+            tables = parse_ordinal_file(data)
+        except ParseError:
+            continue
+        parsed += 1
+        assert isinstance(tables, dict)
+        for module, table in tables.items():
+            assert isinstance(module, str) and module and isinstance(table, dict)
+            assert all(0 < ordinal <= 0xFFFF and is_plausible_api_name(name) for ordinal, name in table.items())
+    assert parsed > 100
+
+
+def test_fuzz_hash_specs():
+    rng = random.Random(SEED)
+    built = 0
+    numbers = ("0", "1", "0x10", "0X5A5A5A5A", "4294967295", "0xffffffffffffffff", "18446744073709551616", "-1",
+               "x", "", " 0x1 ", "1" * 25, "0x", "1e3")
+    for _ in range(ITERATIONS):
+        algorithm = rng.choice(sorted(ALGORITHMS) + ["", "md5", " ROR13 ", "Crc32", random_name(rng)])
+        case = rng.choice(("none", "upper", "lower", "UPPER", " lower ", "title", ""))
+        seed = rng.choice((None, rng.choice(numbers)))
+        xor = rng.choice((None, rng.choice(numbers)))
+        try:
+            spec = parse_hash_spec(algorithm, case=case, wide=rng.random() < 0.5, seed=seed, xor=xor)
+        except ParseError:
+            continue
+        built += 1
+        assert isinstance(spec, HashSpec) and spec.algorithm in ALGORITHMS
+        assert 0 <= spec.xor <= spec.mask and (spec.seed is None or 0 <= spec.seed <= spec.mask)
+    assert built > ITERATIONS // 10
+
+
+_KEYED_KEYS = ("name", "function", "func", "role", "kind", "arg", "namearg", "module", "handle", "module_enc", "out",
+               "ordinal", "enc", "encoding", "module_name", "hash", "module_hash", "algo", "case", "wide", "seed",
+               "xor", "addr", "bogus", "Name", "MODULE-ENC")
+_KEYED_VALUES = {
+    "role": ("resolve", "load", "hash", "loader", "x", ""),
+    "enc": ("ascii", "utf16", "ansi_string", "unicode_string", "cfstring", "ebcdic"),
+    "algo": ("ror13", "crc32", "djb2", "fnv1a_64", "md5", ""),
+    "case": ("upper", "lower", "none", "title"),
+    "wide": ("yes", "no", "1", "0", "maybe", ""),
+}
+
+
+def test_fuzz_keyed_resolver_definitions_round_trip():
+    rng = random.Random(SEED)
+    accepted = 0
+    for _ in range(ITERATIONS * 2):
+        parts = []
+        if rng.random() < 0.9:
+            parts.append("name=" + rng.choice(("f", "Loader::Resolve", "sub_401000", "a b", "~X", "", random_name(rng))))
+        for _ in range(rng.randrange(0, 7)):
+            key = rng.choice(_KEYED_KEYS)
+            canonical = key.lower().replace("_", "").replace("-", "")
+            pool = _KEYED_VALUES.get({"encoding": "enc", "moduleenc": "enc", "kind": "role"}.get(canonical, canonical))
+            if pool and rng.random() < 0.8:
+                value = rng.choice(pool)
+            else:
+                value = rng.choice((str(rng.randrange(-2, 20)), "-", "0x401000", hex(rng.randrange(1 << 70)), "ntdll",
+                                    "", '"quoted"', random_name(rng)[:10]))
+            parts.append(f"{key}={value}")
+        line = rng.choice((", ", "; ", ",")).join(parts)
+        try:
+            spec = parse_extra_resolver(line)
+        except ParseError:
+            continue
+        assert isinstance(spec, ResolverSpec)
+        accepted += 1
+        assert parse_extra_resolver(format_extra_resolver(spec)) == spec, line
+    assert accepted > 100
+
+
+def test_fuzz_json_precheck_with_escape_runs_and_window_boundaries(monkeypatch):
+    rng = random.Random(SEED)
+    monkeypatch.setattr(serialize, "_PRECHECK_WINDOW", 64)  # many window boundaries
+    pieces = ('"', '\\"', "\\\\", "\\", "[", "]", "{", "}", "1" * 20, "9" * 41, ",", ":", " ", "x", '"a"')
+    started = time.perf_counter()
+    for iteration in range(ITERATIONS):
+        parts = []
+        for _ in range(rng.randrange(1, 12)):
+            parts.append(rng.choice(pieces) * rng.randrange(1, 40))
+        if iteration % 400 == 0:
+            parts.append('"' + '\\"' * 200_000)  # a long unterminated run of escaped quotes
+        text = "".join(parts)
+        for candidate in (text, "[" + text + "]", '{"k":' + text + "}"):
+            try:
+                parse_json(candidate)
+            except ParseError:
+                pass
+    assert time.perf_counter() - started < 30  # linear: the earlier regex pre-check was quadratic here
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])

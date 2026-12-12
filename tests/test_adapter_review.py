@@ -6,9 +6,11 @@ import binaryninja as bn
 import pytest
 
 from api_typer import bn_adapter as adapter
+from api_typer.core.errors import ParseError
 from api_typer.core.hashes import HashSpec, compute_hash
 from api_typer.core.models import Dest, ResolvedAPI, Value, WrapperFunc
 from api_typer.core.resolver import ResolutionResult
+from api_typer.core.serialize import MAX_DOCUMENT_BYTES
 from api_typer.core.specs import parse_extra_resolvers
 from test_adapter import basic_pe
 from test_adapter_apply_ext import APPLY, context_pe
@@ -453,3 +455,96 @@ def test_wrapper_rename_respects_a_symbol_without_an_auto_flag():
     assert func.name == "resolve" and summary.wrappers_renamed == 0
     result = ResolutionResult((ResolvedAPI(pe.at(0x1004), "Sleep", None, 1.0, Dest.none()),), (wrapper,))
     assert adapter.apply_results(pe.bv, result).wrappers_renamed == 0
+
+
+# --------------------------------------------------------------------------- corrupt or large view metadata
+
+
+def unreadable_results(bv, error):
+    """``bv.query_metadata`` as Binary Ninja behaves for corrupt stored results (other keys still work)."""
+    real = bv.query_metadata
+
+    def query(key):
+        if key == adapter.METADATA_RESULTS:
+            raise error
+        return real(key)
+    return query
+
+
+@pytest.mark.parametrize("error", [RecursionError("maximum recursion depth exceeded"),
+                                   TypeError("unknown metadata type")])
+def test_unreadable_results_metadata_reads_as_damaged(monkeypatch, error):
+    pe, _main = basic_pe()
+    monkeypatch.setattr(pe.bv, "query_metadata", unreadable_results(pe.bv, error))
+    with pytest.raises(ParseError, match=f"metadata is unreadable: {type(error).__name__}"):
+        adapter.load_results(pe.bv)
+    assert adapter.stored_text(pe.bv) is None
+    sources = adapter.api_candidate_sources(pe.bv)  # the picker still offers the built-in names
+    assert sources["GetProcAddress"][0] == ("resolution API", None) and "VirtualAlloc" in sources
+
+
+def test_large_applied_records_round_trip():
+    pe, _main = basic_pe()
+    applied = {section: {} for section in adapter._APPLIED_SECTIONS}
+    applied["globals"] = {f"{index:x}": f"name_{index}_" + "n" * 1000 for index in range(17_000)}
+    applied["functions"] = {"401000": "GetProcAddress_wrapper"}
+    adapter._store_applied(pe.bv, applied)
+    assert len(pe.bv.metadata[adapter.METADATA_APPLIED]) > MAX_DOCUMENT_BYTES
+    assert adapter._applied_names(pe.bv) == applied  # larger than a results document, read back intact
+
+
+def test_applied_records_beyond_their_limits_are_reported(monkeypatch):
+    pe, _main = basic_pe()
+    monkeypatch.setattr(adapter, "MAX_APPLIED", 3)
+    applied = {section: {} for section in adapter._APPLIED_SECTIONS}
+    applied["locals"] = {f"1000:v{index}": f"v{index}" for index in range(5)}
+    adapter._store_applied(pe.bv, applied)
+    assert len(adapter._applied_names(pe.bv)["locals"]) == 3
+    assert any("5 locals entries; only the first 3 are recorded" in text for _level, text, _logger in bn.LOG)
+    monkeypatch.setattr(adapter, "MAX_APPLIED_BYTES", 600)
+    before = pe.bv.metadata[adapter.METADATA_APPLIED]
+    applied["globals"] = {f"{index:x}": "g" * 300 for index in range(3)}
+    adapter._store_applied(pe.bv, applied)  # too large for the reader: the previous record is kept
+    assert pe.bv.metadata[adapter.METADATA_APPLIED] == before
+    assert any("the previous record is kept" in text for _level, text, _logger in bn.LOG)
+
+
+def test_resolver_seeds_keep_address_bound_resolvers_with_the_same_name():
+    pe = FakePE()
+    specs, errors = parse_extra_resolvers(["name=resolve, addr=0x1000, arg=1", "name=resolve, addr=0x2000, arg=1"])
+    assert not errors
+    seeds = adapter.resolver_seeds(pe.bv, specs)
+    assert (seeds[0x1000], seeds[0x2000]) == ("resolve", "resolve")
+
+
+def test_applied_record_of_a_newer_build_keeps_what_this_build_does_not_know():
+    pe, _main = basic_pe()
+    newer = {"format": adapter.APPLIED_FORMAT, "version": adapter.APPLIED_VERSION + 1,
+             "globals": {"1000": "kept_name"}, "future_section": {"x": [1, 2]}, "future_flag": True}
+    pe.bv.store_metadata(adapter.METADATA_APPLIED, json.dumps(newer))
+    record = adapter._applied_names(pe.bv)
+    assert record["globals"] == {"1000": "kept_name"}  # the sections this build knows are used
+    assert record.carried == {"version": adapter.APPLIED_VERSION + 1, "future_section": {"x": [1, 2]},
+                              "future_flag": True}
+    assert any("written by a newer API Typer" in text for _level, text, _logger in bn.LOG)
+    analysis = adapter.analyze(pe.bv)
+    adapter.apply_results(pe.bv, analysis.result, analysis.tables)  # a run rewrites the record ...
+    stored = json.loads(pe.bv.metadata[adapter.METADATA_APPLIED])
+    assert stored["version"] == adapter.APPLIED_VERSION + 1  # ... without dropping the newer build's parts
+    assert stored["future_section"] == {"x": [1, 2]} and stored["future_flag"] is True
+    assert stored["globals"]["1000"] == "kept_name" and len(stored["globals"]) > 1
+    adapter.remove_annotations(pe.bv)  # the removal resets the known sections only
+    stored = json.loads(pe.bv.metadata[adapter.METADATA_APPLIED])
+    assert stored["future_section"] == {"x": [1, 2]} and stored["version"] == adapter.APPLIED_VERSION + 1
+    assert all(stored[section] == {} for section in adapter._APPLIED_SECTIONS)
+
+
+def test_applied_record_of_this_or_an_older_build_carries_nothing():
+    pe, _main = basic_pe()
+    for version in (adapter.APPLIED_VERSION, 1, "3", None):
+        pe.bv.store_metadata(adapter.METADATA_APPLIED, json.dumps(
+            {"format": adapter.APPLIED_FORMAT, "version": version, "globals": {"a": "b"}, "other": 1}))
+        record = adapter._applied_names(pe.bv)
+        assert record["globals"] == {"a": "b"} and record.carried == {}
+    adapter._store_applied(pe.bv, record)
+    assert json.loads(pe.bv.metadata[adapter.METADATA_APPLIED])["version"] == adapter.APPLIED_VERSION

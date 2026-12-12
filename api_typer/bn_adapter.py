@@ -144,7 +144,13 @@ MAX_COPY_DEPTH = 4
 MAX_TYPE_LIBRARIES = 512
 MAX_CANDIDATES = 100_000
 MAX_APPLIED = 200_000
+#: Largest record of applied changes (written and read; it may be bigger than a results document).
+MAX_APPLIED_BYTES = 128 << 20
 MAX_BLOCKS = 20_000
+#: Block visits allowed per block in one reaching-definitions fixpoint (beyond: address order is used).
+REACHING_VISITS_PER_BLOCK = 64
+#: Calls of :meth:`_FunctionScanner.result_dest` per function after which copies are no longer followed.
+MAX_COPY_VISITS = 4096
 MAX_COPIES_PER_FUNCTION = 2_000
 MAX_EXPORT_NAMES = 500_000
 MAX_HASHED_BYTES = 512 << 20
@@ -404,7 +410,8 @@ def functions_referencing(bv: Any, addresses: Iterable[int]) -> Dict[int, Any]:
     found: Dict[int, Any] = {}
     for address in sorted(set(addresses)):
         try:
-            refs = list(itertools.islice(bv.get_code_refs(address), MAX_REFS_PER_ADDRESS))
+            refs = list(itertools.islice(bv.get_code_refs(address, max_items=MAX_REFS_PER_ADDRESS),
+                                         MAX_REFS_PER_ADDRESS))
         except Exception as exc:
             log("debug", f"no code references for {address:#x}: {exc}")
             continue
@@ -511,6 +518,7 @@ class _Flow:
         self.succ: Dict[int, List[int]] = {}
         self.preds: Dict[int, List[int]] = {}
         self._doms: Optional[Dict[int, List[int]]] = None
+        self._rpo: Optional[List[int]] = None
         self._ancestors: Dict[int, Set[int]] = {}
         try:
             blocks = list(itertools.islice(getattr(mlil, "basic_blocks", None) or [], MAX_BLOCKS + 1))
@@ -559,11 +567,11 @@ class _Flow:
             self._doms = self._compute_dominators()
         return self._doms.get(block, [block])
 
-    def _compute_dominators(self) -> Dict[int, List[int]]:
+    def _post_order(self, root: int, seen: Set[int]) -> List[int]:
+        """Depth-first post-order of the blocks reachable from ``root`` that are not in ``seen`` (updated)."""
         order: List[int] = []
-        seen: Set[int] = set()
-        stack: List[Tuple[int, Iterator[int]]] = [(0, iter(self.succ.get(0, [])))]
-        seen.add(0)
+        stack: List[Tuple[int, Iterator[int]]] = [(root, iter(self.succ.get(root, [])))]
+        seen.add(root)
         while stack:
             node, children = stack[-1]
             child = next(children, None)
@@ -573,6 +581,24 @@ class _Flow:
             elif child not in seen:
                 seen.add(child)
                 stack.append((child, iter(self.succ.get(child, []))))
+        return order
+
+    @property
+    def rpo(self) -> List[int]:
+        """Every block in reverse post-order: a depth-first search from the entry block, continued from the
+        blocks it did not reach (in block order).  A fixpoint over this order settles in a few rounds."""
+        if self._rpo is None:
+            seen: Set[int] = set()
+            post: List[int] = []
+            for number in sorted(self.succ):
+                if number not in seen:
+                    post += self._post_order(number, seen)
+            post.reverse()
+            self._rpo = post
+        return self._rpo
+
+    def _compute_dominators(self) -> Dict[int, List[int]]:
+        order = self._post_order(0, set())
         order.reverse()
         rank = {node: number for number, node in enumerate(order)}
         idom: Dict[int, int] = {0: 0}
@@ -648,7 +674,10 @@ class _FunctionScanner:
         self._instructions: Optional[List[Any]] = None
         self._stack_writes: Optional[List[Tuple[int, Optional[int], int, bytes]]] = None
         self._returned_loads: Optional[Set[Any]] = None
-        self._reaching_cache: Dict[Any, Dict[int, Set[int]]] = {}
+        # variable -> reaching definitions per block, or None when the fixpoint exceeded its budget
+        self._reaching_cache: Dict[Any, Optional[Dict[int, Set[int]]]] = {}
+        self._copy_visits = 0
+        self._copy_limit_logged = False
 
     # -- function-wide facts
     @property
@@ -701,33 +730,49 @@ class _FunctionScanner:
         if same:
             return {same[-1]}
         key = _var_ident(var) if _var_ident(var) is not None else id(var)
-        incoming = self._reaching_cache.get(key)
-        if incoming is None:
-            last: Dict[int, int] = {}
-            for index in indexes:
-                owner = flow.block_of(index)
-                if owner is not None:
-                    last[owner] = max(index, last.get(owner, -1))
-            out: Dict[int, Set[int]] = {number: ({last[number]} if number in last else set()) for number in flow.succ}
-            changed, rounds = True, 0
-            while changed and rounds <= len(flow.succ) + 2:
-                changed, rounds = False, rounds + 1
-                for number in sorted(flow.succ):
-                    if number in last:
-                        continue
-                    merged: Set[int] = set()
-                    for pred in flow.preds.get(number, []):
-                        merged |= out[pred]
-                    if merged != out[number]:
-                        out[number], changed = merged, True
-            incoming = {}
-            for number in flow.succ:
-                merged = set()
+        if key in self._reaching_cache:
+            incoming = self._reaching_cache[key]
+        else:
+            incoming = self._reaching_fixpoint(flow, indexes)
+            self._reaching_cache[key] = incoming
+        if incoming is None:  # the fixpoint exceeded its budget: address order, as without basic blocks
+            before = [index for index in indexes if index < use_index]
+            return {before[-1]} if before else set(indexes)
+        return set(incoming.get(block, set()))
+
+    @staticmethod
+    def _reaching_fixpoint(flow: _Flow, indexes: Sequence[int]) -> Optional[Dict[int, Set[int]]]:
+        """Block -> definitions (instruction indexes) that may reach its start, or ``None`` when the fixpoint
+        needs more than :data:`REACHING_VISITS_PER_BLOCK` block visits per block."""
+        last: Dict[int, int] = {}
+        for index in indexes:
+            owner = flow.block_of(index)
+            if owner is not None:
+                last[owner] = max(index, last.get(owner, -1))
+        out: Dict[int, Set[int]] = {number: ({last[number]} if number in last else set()) for number in flow.succ}
+        budget = REACHING_VISITS_PER_BLOCK * len(flow.succ)
+        visits = 0
+        changed, rounds = True, 0
+        while changed and rounds <= len(flow.succ) + 2:
+            changed, rounds = False, rounds + 1
+            for number in flow.rpo:
+                if number in last:
+                    continue
+                visits += 1
+                if visits > budget:
+                    return None
+                merged: Set[int] = set()
                 for pred in flow.preds.get(number, []):
                     merged |= out[pred]
-                incoming[number] = merged
-            self._reaching_cache[key] = incoming
-        return set(incoming.get(block, set()))
+                if merged != out[number]:
+                    out[number], changed = merged, True
+        incoming: Dict[int, Set[int]] = {}
+        for number in flow.succ:
+            merged = set()
+            for pred in flow.preds.get(number, []):
+                merged |= out[pred]
+            incoming[number] = merged
+        return incoming
 
     def _induction(self, var: Any) -> Optional[Tuple[int, int]]:
         """``(initial value, step)`` of a loop variable ``v = c; ... v = v + step``."""
@@ -985,6 +1030,7 @@ class _FunctionScanner:
 
     def result_dest(self, var: Any, definition: Any = None, depth: int = 0) -> Dest:
         """Where the value that ``definition`` (a call or copy) gives ``var`` is stored."""
+        self._copy_visits += 1
         defs = self._defs(var)
         single = len(defs) <= 1
         def_index = _index(definition) if definition is not None else None
@@ -1022,7 +1068,14 @@ class _FunctionScanner:
                 stored = candidate
         if stored is not None:
             return stored
-        if depth < MAX_COPY_DEPTH:
+        follow = depth < MAX_COPY_DEPTH
+        if follow and copies and self._copy_visits > MAX_COPY_VISITS:
+            follow = False  # copies that fan out: stop following them in this function, as at the depth limit
+            if not self._copy_limit_logged:
+                self._copy_limit_logged = True
+                log("debug", f"{self.start:#x}: more than {MAX_COPY_VISITS} variable copies followed; "
+                             f"further copies are not followed")
+        if follow:
             local_copies: List[Tuple[Any, Dest]] = []
             for copy in copies:
                 followed = self.result_dest(copy.dest, copy, depth + 1)
@@ -1900,6 +1953,8 @@ class Analysis:
     candidates: List[Tuple[int, str, str]] = field(default_factory=list)
     notices: List[str] = field(default_factory=list)
     round_limit_hit: bool = False
+    #: The scan stopped because the call sites reached :attr:`EngineLimits.max_calls`.
+    call_limit_hit: bool = False
     #: Type libraries whose export names hashes were matched against (empty: no hash resolver).
     hash_libraries: List[str] = field(default_factory=list)
 
@@ -2003,6 +2058,10 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
             reason = _skip_reason(func, scanner)
             if reason and not found:
                 analysis.skipped.append((start, str(getattr(func, "name", "") or f"sub_{start:x}"), reason))
+            if len(calls) + len(found) > engine.limits.max_calls:
+                analysis.truncated = True
+                analysis.call_limit_hit = True
+                break
             calls.extend(found)
             scanned[start] = func
         result = engine.resolve(calls, registry.facts.values())
@@ -2026,7 +2085,12 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
         pending = {start: func for start, func in functions_referencing(bv, follow).items() if start not in scanned}
         if pending and analysis.rounds >= MAX_ROUNDS:
             analysis.round_limit_hit = True
-    if analysis.truncated:
+    if cancelled is not None and cancelled():
+        analysis.cancelled = True
+    if analysis.call_limit_hit:
+        analysis.notices.append(f"the scan stopped at {len(calls)} call sites (limit reached: "
+                                f"{engine.limits.max_calls}); the results are incomplete")
+    elif analysis.truncated:
         analysis.notices.append(f"the scan stopped after {len(scanned)} functions (limit reached: "
                                 f"{options.max_functions}); the results are incomplete")
     if analysis.round_limit_hit:
@@ -2053,6 +2117,8 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
         if progress is not None:
             progress("looking for hand-written resolvers")
         analysis.candidates = detect_custom_resolvers(bv, known, cancelled=cancelled, notices=analysis.notices)
+        if cancelled is not None and cancelled():
+            analysis.cancelled = True
     return analysis
 
 
@@ -2156,20 +2222,43 @@ _APPLIED_SECTIONS = ("globals", "locals", "types", "data", "calls", "functions",
                      "param_types", "call_types")
 
 
-def _applied_names(bv: Any) -> Dict[str, Dict[str, str]]:
-    """What this plugin applied earlier (so that re-runs may update it and the removal command can undo it)."""
-    empty: Dict[str, Dict[str, str]] = {section: {} for section in _APPLIED_SECTIONS}
+class _AppliedRecord(dict):
+    """The sections of the record of applied changes (``section -> {key: value}``).
+
+    ``carried`` holds what a newer API Typer stored beyond the sections this build knows (its higher
+    ``version`` and any further keys).  :func:`_store_applied` writes it back unchanged, so opening a database
+    in an older build never discards the newer build's record of its own changes.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.carried: Dict[str, Any] = {}
+
+
+def _applied_names(bv: Any) -> _AppliedRecord:
+    """What this plugin applied earlier (so that re-runs may update it and the removal command can undo it).
+
+    Missing or malformed records read as empty; a record written by a newer build (a higher ``version``)
+    is read section by section as far as this build understands it (see :class:`_AppliedRecord`).
+    """
+    empty = _AppliedRecord({section: {} for section in _APPLIED_SECTIONS})
     try:
         raw = bv.query_metadata(METADATA_APPLIED)
     except Exception:
         return empty
     try:
-        document = parse_json(raw) if isinstance(raw, (str, bytes)) else None
+        document = parse_json(raw, max_bytes=MAX_APPLIED_BYTES) if isinstance(raw, (str, bytes)) else None
     except ParseError as exc:
         log("warn", f"ignoring malformed {METADATA_APPLIED} metadata: {exc}")
         return empty
     if not isinstance(document, dict) or document.get("format") != APPLIED_FORMAT:
         return empty
+    version = document.get("version")
+    if isinstance(version, int) and not isinstance(version, bool) and version > APPLIED_VERSION:
+        empty.carried = {key: value for key, value in document.items()
+                         if key != "format" and key not in _APPLIED_SECTIONS}
+        log("info", f"{METADATA_APPLIED} was written by a newer API Typer (version {version}); the parts this "
+                    f"build does not know are kept as they are")
     for section in _APPLIED_SECTIONS:
         items = document.get(section)
         if isinstance(items, dict):
@@ -2178,11 +2267,25 @@ def _applied_names(bv: Any) -> Dict[str, Dict[str, str]]:
     return empty
 
 
-def _store_applied(bv: Any, applied: Mapping[str, Mapping[str, str]]) -> None:
+def _store_applied(bv: Any, applied: Mapping[str, Mapping[str, str]],
+                   carried: Optional[Mapping[str, Any]] = None) -> None:
+    """Record ``applied`` (plus what a newer build stored beyond the known sections: ``carried``, by default
+    ``applied.carried``)."""
     document: Dict[str, Any] = {"format": APPLIED_FORMAT, "version": APPLIED_VERSION}
+    document.update(carried if carried is not None else getattr(applied, "carried", None) or {})
     for section in _APPLIED_SECTIONS:
-        document[section] = dict(itertools.islice(sorted(applied.get(section, {}).items()), MAX_APPLIED))
-    bv.store_metadata(METADATA_APPLIED, json.dumps(document, sort_keys=True, separators=(",", ":")))
+        items = applied.get(section, {})
+        if len(items) > MAX_APPLIED:
+            log("warn", f"{METADATA_APPLIED}: {len(items)} {section} entries; only the first {MAX_APPLIED} are "
+                        f"recorded (Remove Annotations cannot undo the others)")
+        document[section] = dict(itertools.islice(sorted(items.items()), MAX_APPLIED))
+    text = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    if len(text) > MAX_APPLIED_BYTES:
+        # the reader would reject the record and forget every earlier change: keep the previous one instead
+        log("warn", f"{METADATA_APPLIED}: the record of the applied changes would exceed {MAX_APPLIED_BYTES} "
+                    f"bytes; the previous record is kept (Remove Annotations cannot undo this run's changes)")
+        return
+    bv.store_metadata(METADATA_APPLIED, text)
 
 
 def _type_fingerprint(value: Any) -> Optional[str]:
@@ -2504,13 +2607,23 @@ def _name_local(bv: Any, item: ResolvedAPI, options: ApplyOptions, prototypes: P
     return f"named variable {name} ({note})"
 
 
-def _unique_function_name(bv: Any, name: str, address: int) -> str:
+def _unique_function_name(bv: Any, name: str, address: int, taken: Optional[Dict[str, int]] = None) -> str:
+    """``name``, or the first of ``name_2``, ``name_3``, ... that no other function uses.
+
+    ``taken`` (name -> start of the function that has it) caches the names given earlier in the same run, so
+    that renaming many functions to the same name does not query Binary Ninja for every candidate again.
+    """
     candidate, suffix = name, 2
     while True:
-        try:
-            clash = any(getattr(item, "start", address) != address for item in bv.get_functions_by_name(candidate))
-        except Exception:
-            clash = False
+        owner = taken.get(candidate) if taken is not None else None
+        if owner is not None:
+            clash = owner != address
+        else:
+            try:
+                clash = any(getattr(item, "start", address) != address
+                            for item in bv.get_functions_by_name(candidate))
+            except Exception:
+                clash = False
         if not clash:
             return candidate
         candidate = f"{name}_{suffix}"
@@ -2538,12 +2651,15 @@ def _auto_named(func: Any) -> bool:
     return isinstance(start, int) and name.lower() == f"sub_{start:x}"
 
 
-def _rename_function(bv: Any, func: Any, name: str, applied: Dict[str, Dict[str, str]]) -> bool:
+def _rename_function(bv: Any, func: Any, name: str, applied: Dict[str, Dict[str, str]],
+                     taken: Optional[Dict[str, int]] = None) -> bool:
     if not _auto_named(func) and applied["functions"].get(f"{func.start:x}") != func.name:
         return False
-    name = _unique_function_name(bv, c_identifier(name), func.start)
+    name = _unique_function_name(bv, c_identifier(name), func.start, taken)
     if func.name != name:
         bv.define_user_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, func.start, name))
+    if taken is not None:
+        taken[name] = func.start
     applied["functions"][f"{func.start:x}"] = name
     return True
 
@@ -2565,7 +2681,7 @@ def _string_type(bv: Any, encoding: str) -> Any:
 
 
 def _apply_wrapper(bv: Any, wrapper: WrapperFunc, options: ApplyOptions, applied: Dict[str, Dict[str, str]],
-                   summary: ApplySummary) -> None:
+                   summary: ApplySummary, taken: Optional[Dict[str, int]] = None) -> None:
     func = bv.get_function_at(wrapper.addr)
     if func is None:
         return
@@ -2574,7 +2690,7 @@ def _apply_wrapper(bv: Any, wrapper: WrapperFunc, options: ApplyOptions, applied
         summary.wrappers_commented += 1
     if not options.rename_wrappers:
         return
-    if _rename_function(bv, func, _wrapper_name(wrapper), applied):
+    if _rename_function(bv, func, _wrapper_name(wrapper), applied, taken):
         summary.wrappers_renamed += 1
     index = wrapper.param_mapping.get("name")
     if index is None or wrapper.name_encoding not in (ENC_ASCII, ENC_UTF16) or not options.apply_types:
@@ -2592,7 +2708,8 @@ def _apply_wrapper(bv: Any, wrapper: WrapperFunc, options: ApplyOptions, applied
 
 
 def _apply_stub(bv: Any, stub: StubFunc, options: ApplyOptions, prototypes: PrototypeCache,
-                applied: Dict[str, Dict[str, str]], summary: ApplySummary) -> None:
+                applied: Dict[str, Dict[str, str]], summary: ApplySummary,
+                taken: Optional[Dict[str, int]] = None) -> None:
     func = bv.get_function_at(stub.addr)
     if func is None:
         return
@@ -2600,7 +2717,7 @@ def _apply_stub(bv: Any, stub: StubFunc, options: ApplyOptions, prototypes: Prot
         func.comment = merge_comment(getattr(func, "comment", "") or "", stub_comment(stub))
     if not options.rename_wrappers:  # the setting covers renaming and typing stubs, as for wrappers
         return
-    renamed = _rename_function(bv, func, f"{stub.api}_stub", applied)
+    renamed = _rename_function(bv, func, f"{stub.api}_stub", applied, taken)
     typed = False
     if options.apply_types and not getattr(func, "has_user_type", False):
         prototype = prototypes.lookup(stub.api, stub.module)
@@ -2816,9 +2933,10 @@ def apply_results(bv: Any, result: ResolutionResult, tables: Sequence[PointerTab
             except Exception as exc:
                 summary.errors += 1
                 log("warn", f"could not comment the unresolved call at {unresolved.call_site:#x}: {exc}")
+        taken: Dict[str, int] = {}  # function names given in this run -> their function
         for wrapper in result.wrappers:
             try:
-                _apply_wrapper(bv, wrapper, options, applied, summary)
+                _apply_wrapper(bv, wrapper, options, applied, summary, taken)
             except Exception as exc:
                 summary.errors += 1
                 log("warn", f"could not annotate wrapper {wrapper.addr:#x}: {exc}")
@@ -2826,11 +2944,16 @@ def apply_results(bv: Any, result: ResolutionResult, tables: Sequence[PointerTab
             if stub.confidence < options.min_confidence:
                 continue
             try:
-                _apply_stub(bv, stub, options, prototypes, applied, summary)
+                _apply_stub(bv, stub, options, prototypes, applied, summary, taken)
             except Exception as exc:
                 summary.errors += 1
                 log("warn", f"could not annotate stub {stub.addr:#x}: {exc}")
         if options.struct_mode != "off":
+            # the field resolutions by call site (the tables below look up their own call sites only)
+            field_items: Dict[int, List[ResolvedAPI]] = {}
+            for item in result.resolved:
+                if item.dest.kind == DEST_FIELD:
+                    field_items.setdefault(item.call_site, []).append(item)
             for table in tables:
                 if all(entry.confidence < options.min_confidence for entry in table.entries):
                     continue
@@ -2843,12 +2966,12 @@ def apply_results(bv: Any, result: ResolutionResult, tables: Sequence[PointerTab
                 if table.kind == KIND_GLOBAL:
                     continue
                 members = dict(zip((entry.call_site for entry in table.entries), table.member_names()))
-                for item in result.resolved:
-                    if item.dest.kind == DEST_FIELD and item.call_site in members and \
-                            outcomes.get(item.key, "").startswith("comment only (structure field"):
-                        outcomes[item.key] = (f"applied as {table.default_name}.{members[item.call_site]}" if done
-                                              else f"comment only (member {members[item.call_site]} of the "
-                                                   f"structure {table.default_name})")
+                for site, member in members.items():
+                    for item in field_items.get(site, ()):
+                        if outcomes.get(item.key, "").startswith("comment only (structure field"):
+                            outcomes[item.key] = (f"applied as {table.default_name}.{member}" if done
+                                                  else f"comment only (member {member} of the structure "
+                                                       f"{table.default_name})")
         if options.type_call_sites and options.apply_types:
             _type_call_targets(bv, result, options, prototypes, registry, applied, summary)
         try:
@@ -3208,7 +3331,7 @@ def remove_annotations(bv: Any) -> RemovalSummary:
                 summary.errors += 1
                 log("warn", f"could not remove the tag at {key}: {exc}")
         try:
-            _store_applied(bv, {section: {} for section in _APPLIED_SECTIONS})
+            _store_applied(bv, {section: {} for section in _APPLIED_SECTIONS}, applied.carried)
         except Exception as exc:
             log("warn", f"could not reset {METADATA_APPLIED}: {exc}")
     return summary
@@ -3257,6 +3380,8 @@ def load_results(bv: Any) -> Optional[ResultDocument]:
         raw = bv.query_metadata(METADATA_RESULTS)
     except KeyError:
         return None
+    except Exception as exc:  # corrupt metadata: RecursionError for deep arrays, TypeError for unknown types
+        raise ParseError(f"{METADATA_RESULTS} metadata is unreadable: {type(exc).__name__}: {exc}") from None
     if not isinstance(raw, (str, bytes)):
         raise ParseError(f"{METADATA_RESULTS} metadata is not a JSON document")
     return loads(raw)
@@ -3265,7 +3390,7 @@ def load_results(bv: Any) -> Optional[ResultDocument]:
 def stored_text(bv: Any) -> Optional[str]:
     try:
         raw = bv.query_metadata(METADATA_RESULTS)
-    except KeyError:
+    except Exception:  # KeyError when absent; corrupt metadata reads as absent too
         return None
     return raw if isinstance(raw, str) else None
 

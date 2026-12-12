@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .errors import LimitError, ParseError
@@ -146,6 +147,10 @@ HASH_FACTOR = 0.9
 MAX_TABLE_ELEMENTS = 1024
 #: Largest control-flow graph used for reaching definitions (bigger graphs fall back to address order).
 MAX_CFG_BLOCKS = 20_000
+#: Block visits allowed per block in one reaching-definitions fixpoint (beyond: address order is used).
+REACHING_VISITS_PER_BLOCK = 64
+#: Most block entries kept in the reaching-definitions cache of one run (the cache is emptied beyond).
+MAX_REACHING_CACHE_BLOCKS = 1 << 20
 PLATFORMS = frozenset({"windows", "linux", "darwin"})
 
 _KNOWN = "known"
@@ -155,19 +160,19 @@ _MAIN = "main"
 _GLOBAL_SCOPE = "global scope"
 _NEXT = "next"
 _SELF = "self"
-_STATUS_NOTES = {
+_STATUS_NOTES = MappingProxyType({
     _MAIN: "main module",
     _GLOBAL_SCOPE: "global symbol scope (RTLD_DEFAULT)",
     _NEXT: "next object in the search order (RTLD_NEXT)",
     _SELF: "the calling image (RTLD_SELF)",
-}
-_ENCODING_LABELS = {
+})
+_ENCODING_LABELS = MappingProxyType({
     ENC_ASCII: "NUL-terminated string",
     ENC_UTF16: "NUL-terminated UTF-16 string",
     "ansi_string": "ANSI_STRING structure",
     ENC_UNICODE_STRING: "UNICODE_STRING structure",
     ENC_CFSTRING: "CFString",
-}
+})
 
 
 def _is_int(value: object) -> bool:
@@ -322,7 +327,13 @@ _SlotKey = tuple
 
 
 class _Cfg:
-    """Predecessor lists of one function's control-flow graph."""
+    """Predecessor lists of one function's control-flow graph.
+
+    ``rpo`` lists every block in reverse post-order of a depth-first search from the entry block, continued
+    from the blocks it did not reach in their original order (an unreachable predecessor still feeds the
+    reaching-definitions fixpoint).  Most edges then point forward, so a fixpoint over ``rpo`` settles in a
+    few rounds whatever the block layout.
+    """
 
     def __init__(self, facts: FunctionFacts) -> None:
         successors = facts.successors()
@@ -333,6 +344,27 @@ class _Cfg:
                 preds[item].append(block)
         self.preds = preds
         self.order = [block for block, _succ in facts.blocks]
+        self.rpo = self._reverse_post_order(successors)
+
+    def _reverse_post_order(self, successors: Mapping[int, Sequence[int]]) -> List[int]:
+        post: List[int] = []
+        seen: Set[int] = set()
+        for root in self.order:  # the entry block first, then every block it did not reach
+            if root in seen:
+                continue
+            seen.add(root)
+            stack = [(root, iter(successors[root]))]
+            while stack:
+                block, following = stack[-1]
+                child = next(following, None)
+                if child is None:
+                    stack.pop()
+                    post.append(block)
+                elif child not in seen:
+                    seen.add(child)
+                    stack.append((child, iter(successors[child])))
+        post.reverse()
+        return post
 
 
 class _Context:
@@ -348,7 +380,10 @@ class _Context:
         self.facts = dict(facts)
         self.aliases = ObjectAliases(calls)
         self._cfgs: Dict[int, Optional[_Cfg]] = {}
-        self.reaching_cache: Dict[tuple, FrozenSet[int]] = {}
+        # (function, write positions) -> reaching definitions out of every block, or None when the fixpoint
+        # exceeded its budget.  The key determines the answer, so the cache is kept from one iteration to the next.
+        self.reaching_cache: Dict[tuple, Optional[Dict[int, FrozenSet[int]]]] = {}
+        self.reaching_cached_blocks = 0
         self.text_cache: Dict[Tuple[int, str], _Text] = {}
         self.hash_indexes: Dict[HashSpec, HashIndex] = {}
         # carried from one iteration to the next
@@ -367,7 +402,14 @@ class _Context:
         self.slot_modules: Dict[_SlotKey, Set[_Module]] = {}
         self.local_modules: Dict[_LocalKey, List[_Write]] = {}
         self.module_loads: Dict[int, Optional[str]] = {}
-        self.reaching_cache = {}
+
+    def remember_reaching(self, key: tuple, out: Optional[Dict[int, FrozenSet[int]]], blocks: int) -> None:
+        """Cache a reaching-definitions answer (bounded by :data:`MAX_REACHING_CACHE_BLOCKS`)."""
+        if self.reaching_cached_blocks + blocks > MAX_REACHING_CACHE_BLOCKS:
+            self.reaching_cache.clear()
+            self.reaching_cached_blocks = 0
+        self.reaching_cache[key] = out
+        self.reaching_cached_blocks += blocks
 
     def cfg(self, function: Optional[int]) -> Optional[_Cfg]:
         if function is None:
@@ -427,8 +469,8 @@ class ResolutionEngine:
         or ``None`` (no string constants can then be read).
     :param pointer_size: 4 or 8.
     :param big_endian: byte order of pointers and UTF-16 text.
-    :param ordinal_tables: canonical module -> {ordinal: name}; consulted
-        before the built-in :data:`~.ordinals.KNOWN_ORDINALS`.
+    :param ordinal_tables: canonical module -> {ordinal: name}, the names
+        given to ordinals (no tables are built in).
     :param extra_specs: additional resolver specs by canonical name (see
         :func:`~.specs.parse_extra_resolvers`).
     :param limits: :class:`EngineLimits`.
@@ -634,21 +676,37 @@ class ResolutionEngine:
         usable = cfg is not None and block in cfg.blocks and order is not None and \
             all(write.block in cfg.blocks and write.order is not None for write in writes)  # type: ignore[union-attr]
         if not usable:
-            before = [write for write in writes if write.addr < addr]
-            return [before[-1]] if before else []
+            return self._last_before(writes, addr)
         assert cfg is not None
         same = [write for write in writes if write.block == block and write.order < order]  # type: ignore[operator]
         if same:
             return [max(same, key=lambda write: write.order)]  # type: ignore[arg-type, return-value]
         key = (function, tuple((write.addr, write.block, write.order) for write in writes))
-        incoming = ctx.reaching_cache.get((key, block))
-        if incoming is None:
-            incoming = self._reaching_into(cfg, writes, block)  # type: ignore[arg-type]
-            ctx.reaching_cache[(key, block)] = incoming
+        if key in ctx.reaching_cache:
+            out = ctx.reaching_cache[key]
+        else:
+            out = self._reaching_out(cfg, writes)
+            ctx.remember_reaching(key, out, len(cfg.blocks))
+        if out is None:  # the fixpoint exceeded its budget: address order, as for graphs that are too large
+            return self._last_before(writes, addr)
+        preds = cfg.preds[block]  # type: ignore[index]
+        incoming = frozenset().union(*(out[pred] for pred in preds)) if preds else frozenset()
         return [write for index, write in enumerate(writes) if index in incoming]
 
     @staticmethod
-    def _reaching_into(cfg: _Cfg, writes: Sequence[_Write], target: int) -> FrozenSet[int]:
+    def _last_before(writes: Sequence[_Write], addr: int) -> List[_Write]:
+        """The last write before ``addr`` in address order (without usable control flow)."""
+        before = [write for write in writes if write.addr < addr]
+        return [before[-1]] if before else []
+
+    @staticmethod
+    def _reaching_out(cfg: _Cfg, writes: Sequence[_Write]) -> Optional[Dict[int, FrozenSet[int]]]:
+        """Block -> indexes of the ``writes`` that may reach its end (the least fixpoint).
+
+        The blocks are visited in reverse post-order, so that reducible graphs settle in a few rounds whatever
+        their layout.  ``None`` when the fixpoint needs more than :data:`REACHING_VISITS_PER_BLOCK` visits per
+        block.
+        """
         last: Dict[int, int] = {}
         for index, write in enumerate(writes):
             current = last.get(write.block)  # type: ignore[arg-type]
@@ -656,21 +714,26 @@ class ResolutionEngine:
                 last[write.block] = index  # type: ignore[index]
         out: Dict[int, FrozenSet[int]] = {block: frozenset({last[block]}) if block in last else frozenset()
                                           for block in cfg.blocks}
+        shared: Dict[FrozenSet[int], FrozenSet[int]] = {}  # one object per distinct set keeps the cache small
+        budget = REACHING_VISITS_PER_BLOCK * len(cfg.blocks)
+        visits = 0
         changed = True
         rounds = 0
         while changed and rounds <= len(cfg.blocks) + 2:
             changed = False
             rounds += 1
-            for block in cfg.order:
+            for block in cfg.rpo:
                 if block in last:
                     continue
+                visits += 1
+                if visits > budget:
+                    return None
                 incoming = frozenset().union(*(out[pred] for pred in cfg.preds[block])) if cfg.preds[block] \
                     else frozenset()
                 if incoming != out[block]:
-                    out[block] = incoming
+                    out[block] = shared.setdefault(incoming, incoming)
                     changed = True
-        preds = cfg.preds[target]
-        return frozenset().union(*(out[pred] for pred in preds)) if preds else frozenset()
+        return out
 
     # ------------------------------------------------------------------ classification
 
@@ -1655,6 +1718,11 @@ class ResolutionEngine:
         for item in resolved:
             if item.function is not None and item.index is None and not item.via:
                 by_function.setdefault(item.function, []).append(item)
+        # the indirect calls of each of those functions, in address order (ctx.calls is sorted by address)
+        by_caller: Dict[int, List[ResolutionCall]] = {}
+        for call in ctx.calls:
+            if call.target_value is not None and call.function in by_function:
+                by_caller.setdefault(call.function, []).append(call)  # type: ignore[arg-type]
         stubs: List[StubFunc] = []
         for function, items in sorted(by_function.items()):
             if len(items) != 1 or function in ctx.wrappers:
@@ -1662,8 +1730,8 @@ class ResolutionEngine:
             item = items[0]
             value = self._dest_value(item.dest)
             slot = self._slot_key(value, function, ctx) or self._local_key(value, function)
-            for call in ctx.calls:
-                if call.function != function or call.target_value is None or call.addr == item.call_site:
+            for call in by_caller.get(function, ()):
+                if call.addr == item.call_site:
                     continue
                 target = call.target_value
                 through = (target.kind == CALL and target.data == item.call_site) or \

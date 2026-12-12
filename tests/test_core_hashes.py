@@ -94,6 +94,37 @@ def test_hash_index_lookups():
         HashIndex(spec, [])  # type: ignore[arg-type]
 
 
+def test_hash_index_filters_versioned_shared_objects():
+    spec = HashSpec("ror13")
+    index = HashIndex(spec, {"libc.so.6": ["open", "close"], "libfoo.so.1": ["open"], "/usr/lib/libm.so": ["sin"]})
+    value = compute_hash(spec, "open")
+    assert sorted(index.lookup(value)) == [("libc.so.6", "open"), ("libfoo.so.1", "open")]
+    # the resolver passes canonical module names ("libc"); the index keys are file names
+    assert index.lookup(value, ["libc"]) == [("libc.so.6", "open")]
+    assert index.lookup(value, ["libc.so.6"]) == [("libc.so.6", "open")]
+    assert index.lookup(compute_hash(spec, "sin"), ["libm"]) == [("/usr/lib/libm.so", "sin")]
+    assert index.lookup(value, ["libbar"]) == []
+
+
+def _block_api_module_hash(module):
+    """Metasploit block_api's module hash byte by byte: ``cmp al, 'a'; jl`` compares signed bytes."""
+    value = 0
+    for byte in (module + "\0").encode("utf-16-le"):
+        signed = byte - 0x100 if byte >= 0x80 else byte
+        if signed >= 0x61:
+            byte -= 0x20
+        value = ((((value >> 13) | (value << 19)) & 0xFFFFFFFF) + byte) & 0xFFFFFFFF
+    return value
+
+
+def test_block_api_module_hash_keeps_bytes_above_0x7f():
+    spec = HashSpec("ror13_module")
+    for module in ("kernel32.dll", "KERNEL32.DLL", "café.dll", "ÿmodà.dll", "wß2_32.dll"):
+        assert module_hash(spec, module) == _block_api_module_hash(module), module
+    assert module_hash(spec, "café.dll") != module_hash(spec, "CAFÉ.DLL")  # 0xE9 is not folded
+    assert compute_hash(spec, "LoadLibraryA", "kernel32.dll") == 0x0726774C  # the published vector is unchanged
+
+
 def test_hash_index_limits(monkeypatch):
     import api_typer.core.hashes as module
 

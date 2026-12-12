@@ -53,7 +53,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .errors import LimitError, ParseError
+from .errors import LimitError, NewerVersionError, ParseError
 from .models import (
     CALL,
     CONST,
@@ -104,9 +104,14 @@ MAX_META_KEYS = 64
 MAX_META_TEXT = 4096
 MAX_NUMBER_DIGITS = 40
 
-_STRINGS = re.compile(r'"(?:[^"\\]|\\.)*"', re.S)
-_BRACKETS = re.compile(r"[\[\]{}]")
-_LONG_NUMBER = re.compile(r"[0-9]{%d,}" % (MAX_NUMBER_DIGITS + 1))
+#: Characters examined by one regular-expression call of :func:`_precheck`, so that no single C call holds
+#: the GIL over a whole large document.
+_PRECHECK_WINDOW = 1 << 20
+#: Outside a string: a quote, a bracket, or a number longer than the limit.
+_OUTSIDE = re.compile(r'["\[\]{}]|[0-9]{%d}' % (MAX_NUMBER_DIGITS + 1))
+#: Inside a string: everything up to the closing quote.  Nothing follows the pattern, so it never fails or
+#: backtracks.
+_STRING_BODY = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*', re.S)
 _SECTIONS = ("resolved", "wrappers", "unresolved")
 MAX_NAME_TEXT = 1024
 MAX_STATUS_TEXT = 512
@@ -435,8 +440,8 @@ def _get(obj: Mapping[str, Any], key: str, path: str, default: Any = ..., kinds:
     return value
 
 
-_KIND_NAMES = {int: "integer", float: "number", str: "string", list: "array", dict: "object", bool: "boolean",
-               type(None): "null"}
+_KIND_NAMES = MappingProxyType({int: "integer", float: "number", str: "string", list: "array", dict: "object",
+                                bool: "boolean", type(None): "null"})
 _NULL = type(None)
 
 
@@ -640,24 +645,62 @@ def _no_duplicates(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
 
 
 def _precheck(text: str) -> None:
-    skeleton = _STRINGS.sub('""', text)
-    if _LONG_NUMBER.search(skeleton):
-        raise LimitError(f"numbers with more than {MAX_NUMBER_DIGITS} digits are not allowed")
+    """Reject numbers longer than :data:`MAX_NUMBER_DIGITS` and nesting deeper than :data:`MAX_DEPTH`.
+
+    Brackets and digits inside strings do not count.  The scan is linear and keeps every regular-expression
+    call within one window of :data:`_PRECHECK_WINDOW` characters; the state (inside a string or not, the
+    nesting depth) carries over from one window to the next.  Outside a string, consecutive windows overlap
+    by ``MAX_NUMBER_DIGITS`` characters (the longest match minus one), so a long number that crosses a
+    window boundary is still found.  An unterminated string is left to ``json.loads``, which rejects it.
+    """
+    size = len(text)
+    window = max(_PRECHECK_WINDOW, 2 * (MAX_NUMBER_DIGITS + 1))
+    pos = 0
     depth = 0
-    for bracket in _BRACKETS.findall(skeleton):
-        if bracket in "[{":
+    in_string = False
+    while pos < size:
+        end = min(size, pos + window)
+        if in_string:
+            match = _STRING_BODY.match(text, pos, end)
+            stop = match.end() if match is not None else pos
+            if stop < end and text[stop] == '"':
+                in_string = False
+                pos = stop + 1
+            elif stop < end:
+                # A backslash is the last character of the window; the character it escapes is in the next
+                # one (or, at the end of the text, missing).
+                pos = end + 1
+            else:
+                pos = end
+            continue
+        found = _OUTSIDE.search(text, pos, end)
+        if found is None:
+            pos = end if end == size else end - MAX_NUMBER_DIGITS
+            continue
+        token = found.group()
+        if token == '"':
+            in_string = True
+        elif token in "[{":
             depth += 1
             if depth > MAX_DEPTH:
                 raise LimitError(f"nesting deeper than {MAX_DEPTH} levels")
-        else:
+        elif token in "]}":
             depth -= 1
+        else:
+            raise LimitError(f"numbers with more than {MAX_NUMBER_DIGITS} digits are not allowed")
+        pos = found.end()
 
 
-def parse_json(data: Union[str, bytes, bytearray]) -> Any:
-    """``json.loads`` for untrusted text with the limits of this module."""
+def parse_json(data: Union[str, bytes, bytearray], *, max_bytes: Optional[int] = None) -> Any:
+    """``json.loads`` for untrusted text with the limits of this module.
+
+    ``max_bytes`` replaces :data:`MAX_DOCUMENT_BYTES` as the size limit (for records that may be larger
+    than a results document).
+    """
+    limit = MAX_DOCUMENT_BYTES if max_bytes is None else max_bytes
     if isinstance(data, (bytes, bytearray)):
-        if len(data) > MAX_DOCUMENT_BYTES:
-            raise LimitError(f"document larger than {MAX_DOCUMENT_BYTES} bytes")
+        if len(data) > limit:
+            raise LimitError(f"document larger than {limit} bytes")
         try:
             text = bytes(data).decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -666,9 +709,9 @@ def parse_json(data: Union[str, bytes, bytearray]) -> Any:
         text = data
     else:
         raise ParseError(f"expected JSON text, got {type(data).__name__}")
-    if len(text) > MAX_DOCUMENT_BYTES:
-        raise LimitError(f"document larger than {MAX_DOCUMENT_BYTES} characters")
-    if text.startswith("﻿"):
+    if len(text) > limit:
+        raise LimitError(f"document larger than {limit} characters")
+    if text.startswith("\ufeff"):
         text = text[1:]
     _precheck(text)
     try:
@@ -688,6 +731,9 @@ def from_document(obj: Any) -> ResultDocument:
     version = document.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         raise ParseError("document version must be an integer")
+    if version > FORMAT_VERSION:
+        raise NewerVersionError(f"unsupported document version {version}: written by a newer version of API Typer "
+                                f"(this build reads version {FORMAT_VERSION})")
     if version != FORMAT_VERSION:
         raise ParseError(f"unsupported document version {version} (this build reads version {FORMAT_VERSION})")
     meta = _check_meta(_object(document.get("meta", {}), "meta"))

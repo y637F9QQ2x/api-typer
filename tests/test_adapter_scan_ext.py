@@ -1,6 +1,8 @@
 """MLIL scanning: fields, stack objects, out-parameters, copies, loops, control flow, identity."""
 
+import random
 import struct
+import time
 
 import binaryninja as bn
 
@@ -379,6 +381,155 @@ def test_view_identity_and_comparison():
     assert adapter.compare_identity(dict(identity, image_base=0), no_hash)[::2] == ("rebased", pe.base)
     bare = adapter.view_identity(bn.BinaryView(b"", filename=""))
     assert "sha256" not in bare and "file" not in bare
+
+
+def backward_chain_function(pe, blocks, special):
+    """One instruction per block; block 0 jumps to the last block, which falls through down to block 1 (a
+    layout against the flow).  ``special`` maps a block to the builder of its instruction (others are nops)."""
+    func = pe.function(0x1000)
+    il = func.il
+    for block in range(blocks):
+        address = pe.at(0x1000 + 4 * block)
+        builder = special.get(block)
+        if builder is None:
+            il.nop(address)
+        else:
+            builder(il, address)
+    il.blocks([(0, 1, (blocks - 1,)), (1, 2, ())] + [(block, block + 1, (block - 1,)) for block in range(2, blocks)])
+    return func
+
+
+def chain_with_two_definitions(blocks):
+    """``p = GetProcAddress(...)`` in the last block, ``p = 0`` in the middle one, and stores of ``p`` before
+    the middle block (to 0x6000, reached by the call) and after it (to 0x6100, reached by ``p = 0``)."""
+    pe = FakePE()
+    gpa = pe.iat("GetProcAddress")
+    sleep = pe.string("Sleep")
+    middle, late, early = blocks // 2, blocks * 3 // 4, blocks // 4
+    special = {
+        blocks - 1: lambda il, at: il.call(at, il.imp(gpa), [il.const(0), il.const_ptr(sleep)], output="p"),
+        middle: lambda il, at: il.set_var(at, "p", il.const(0)),
+        late: lambda il, at: il.store(at, il.const_ptr(pe.at(0x6000)), il.var("p")),
+        early: lambda il, at: il.store(at, il.const_ptr(pe.at(0x6100)), il.var("p")),
+    }
+    return pe, backward_chain_function(pe, blocks, special), (middle, late, early)
+
+
+def test_reaching_definitions_on_a_long_backward_chain():
+    blocks = 2000
+    pe, func, (middle, late, early) = chain_with_two_definitions(blocks)
+    started = time.perf_counter()
+    found, _registry = records(pe, func)
+    assert time.perf_counter() - started < 30  # a regression guard: the round-robin fixpoint was quadratic
+    assert found[0x1000 + 4 * (blocks - 1)].dest_var == Dest.global_(pe.at(0x6000))  # the store it reaches
+    scanner = adapter._FunctionScanner(pe.bv, func, adapter.VariableRegistry(), 8)
+    var = func.var("p")
+    definitions = scanner._defs(var)
+    assert scanner._reaching_defs(var, definitions, late) == {blocks - 1}
+    assert scanner._reaching_defs(var, definitions, early) == {middle}
+
+
+def test_adapter_reaching_definitions_fall_back_to_address_order_beyond_their_budget(monkeypatch):
+    pe, func, (middle, late, early) = chain_with_two_definitions(40)
+    monkeypatch.setattr(adapter, "REACHING_VISITS_PER_BLOCK", 0)
+    scanner = adapter._FunctionScanner(pe.bv, func, adapter.VariableRegistry(), 8)
+    var = func.var("p")
+    definitions = scanner._defs(var)
+    assert scanner._reaching_defs(var, definitions, late) == {middle}  # the last definition before it
+    assert scanner._reaching_defs(var, definitions, early) == {middle, 39}  # none before it: all of them
+    assert scanner._reaching_cache[var.identifier] is None  # decided once for the variable
+
+
+def old_reaching_into(flow, indexes):
+    """The round-robin fixpoint of earlier builds (block order): the oracle."""
+    last = {}
+    for index in indexes:
+        owner = flow.block_of(index)
+        if owner is not None:
+            last[owner] = max(index, last.get(owner, -1))
+    out = {number: ({last[number]} if number in last else set()) for number in flow.succ}
+    changed, rounds = True, 0
+    while changed and rounds <= len(flow.succ) + 2:
+        changed, rounds = False, rounds + 1
+        for number in sorted(flow.succ):
+            if number in last:
+                continue
+            merged = set()
+            for pred in flow.preds.get(number, []):
+                merged |= out[pred]
+            if merged != out[number]:
+                out[number], changed = merged, True
+    incoming = {}
+    for number in flow.succ:
+        merged = set()
+        for pred in flow.preds.get(number, []):
+            merged |= out[pred]
+        incoming[number] = merged
+    return incoming
+
+
+def test_adapter_reaching_definitions_match_the_round_robin_fixpoint():
+    rng = random.Random(20261211)
+    pe = FakePE()
+    for case in range(2000):
+        count = rng.randint(1, 8)
+        func = pe.function(0x10000 + 0x40 * case)
+        for index in range(count):
+            func.il.nop(pe.at(0x10000 + 0x40 * case + index))
+        successors = [tuple(sorted(rng.sample(range(count), rng.randint(0, min(3, count))))) for _ in range(count)]
+        func.il.blocks([(index, index + 1, successors[index]) for index in range(count)])  # loops, dead blocks
+        flow = adapter._Flow(func.mlil)
+        assert flow.ok and sorted(flow.rpo) == list(range(count))
+        indexes = sorted(rng.sample(range(count), rng.randint(1, count)))
+        assert adapter._FunctionScanner._reaching_fixpoint(flow, indexes) == old_reaching_into(flow, indexes), \
+            (successors, indexes)
+
+
+def test_copy_fan_out_is_bounded():
+    """``p`` is copied to a0..a29; each aN to b0..b29 on its own branch, each bN to c0..c29, each cN to d0..d29.
+    The branches merge, so every definition of bN, cN and dN reaches their uses: 30**4 copy paths."""
+    pe = FakePE()
+    gpa = pe.iat("GetProcAddress")
+    func = pe.function(0x1000)
+    il = func.il
+    width = 30
+    addresses = iter(range(pe.at(0x1000), pe.at(0x1000) + 4 * 10_000, 4))
+    il.call(next(addresses), il.imp(gpa), [il.const(0), il.const_ptr(pe.string("Sleep"))], output="p")
+    for index in range(width):
+        il.set_var(next(addresses), f"a{index}", il.var("p"))
+    layout = [[0, width + 1, []]]  # [first instruction, end, successors] per block
+
+    def block(successors=()):
+        start = layout[-1][1]
+        layout.append([start, start, list(successors)])
+        return len(layout) - 1
+
+    for source, target in (("a", "b"), ("b", "c"), ("c", "d")):
+        branches = []
+        for left in range(width):  # one branch per source variable, each copying it 30 ways
+            branches.append(block())
+            for right in range(width):
+                il.set_var(next(addresses), f"{target}{right}", il.var(f"{source}{left}"))
+                layout[-1][1] += 1
+        layout[branches[0] - 1][2] = branches  # the block before the branches leads to each of them
+        merge = block()
+        il.nop(next(addresses))
+        layout[-1][1] += 1
+        for branch in branches:
+            layout[branch][2] = [merge]
+    il.blocks([(start, end, tuple(successors)) for start, end, successors in layout])
+    mlil = func.mlil
+    variables = [func.var("p")] + [func.var(f"{prefix}{index}") for prefix in "abcd" for index in range(width)]
+    definitions = {var: mlil.get_var_definitions(var) for var in variables}
+    uses = {var: mlil.get_var_uses(var) for var in variables}
+    mlil.get_var_definitions = lambda var: definitions.get(var, [])  # indexed: only the scanner's work is timed
+    mlil.get_var_uses = lambda var: uses.get(var, [])
+    started = time.perf_counter()
+    found, _registry = records(pe, func)
+    assert time.perf_counter() - started < 30  # 30**4 copy paths were followed one by one
+    dest = found[0x1000].dest_var
+    assert (dest.kind, dest.var, dest.shared) == ("local", "a0", False)  # the first copy is still the one named
+    assert sum("variable copies followed" in text for _level, text, _logger in bn.LOG) == 1
 
 
 def test_flow_dominators_and_ancestors():

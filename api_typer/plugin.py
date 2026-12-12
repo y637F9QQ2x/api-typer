@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
+import stat
 import threading
 import traceback
 from dataclasses import dataclass, field
@@ -14,7 +16,7 @@ import binaryninja as bn
 
 from . import __version__
 from . import bn_adapter as adapter
-from .core.errors import ParseError
+from .core.errors import NewerVersionError, ParseError
 from .core.fuzzy_rank import rank_api_matches
 from .core.hashes import ALGORITHMS
 from .core.normalizer import is_plausible_symbol_name
@@ -50,10 +52,16 @@ EXPORT_FILTER = "API Typer results (*.json);;CSV table (*.csv)"
 IMPORT_FILTER = "API Typer results (*.json)"
 PICKER_RESULTS = 25
 MAX_ORDINAL_FILE_BYTES = 16 * 1024 * 1024
+#: Longest function name used as the name= of a 'Treat Function as Resolver...' entry (definitions are limited
+#: to 512 characters; addr= binds the entry, the name only describes it).
+MAX_LABEL = 256
+#: Longest function name shown in a title or a scope (longer names are shortened).
+MAX_SHOWN_NAME = 200
 
 _REGISTERED = False
 _NOT_PROJECT_OR_RESOURCE = ["SettingsProjectScope", "SettingsResourceScope"]
-_RUNNING: Dict[int, "ResolveTask"] = {}
+#: View -> the background task working on it (one at a time per view).
+_RUNNING: Dict[int, Any] = {}
 _RUNNING_LOCK = threading.Lock()
 
 NO_SEEDS_GUIDANCE = (
@@ -193,7 +201,10 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         "type": "string",
         "default": "",
         "description": ("Path of a JSON file {\"module.dll\": {\"ordinal\": \"Name\", ...}, ...} with export names "
-                        "for ordinals (MFC or Visual Basic runtimes, private DLLs). Its names take precedence."),
+                        "for ordinals (MFC or Visual Basic runtimes, private DLLs, or any library whose type library "
+                        "has no ordinal names; no ordinal tables are built in). Its names take precedence over the "
+                        "type libraries' ordinal names."),
+        "ignore": _NOT_PROJECT_OR_RESOURCE,
     }),
     ("hashLibraries", {
         "title": "Hash libraries",
@@ -241,10 +252,17 @@ def _load_ordinal_file(path: str) -> Dict[str, Dict[int, str]]:
         return {}
     try:
         source = Path(path).expanduser()
-        if source.stat().st_size > MAX_ORDINAL_FILE_BYTES:
+        status = source.stat()
+        if not stat.S_ISREG(status.st_mode):  # a directory, a device (/dev/zero) or a FIFO
+            raise ParseError("not a regular file")
+        if status.st_size > MAX_ORDINAL_FILE_BYTES:
             raise ParseError(f"larger than {MAX_ORDINAL_FILE_BYTES} bytes")
-        return parse_ordinal_file(source.read_bytes())
-    except (OSError, ParseError) as exc:
+        with source.open("rb") as handle:  # bounded: the file may have grown since stat()
+            data = handle.read(MAX_ORDINAL_FILE_BYTES + 1)
+        if len(data) > MAX_ORDINAL_FILE_BYTES:
+            raise ParseError(f"larger than {MAX_ORDINAL_FILE_BYTES} bytes")
+        return parse_ordinal_file(data)
+    except (OSError, ParseError, MemoryError) as exc:
         adapter.log("warn", f"{_key('ordinalFile')}: cannot use {path}: {exc}")
         return {}
 
@@ -271,6 +289,14 @@ class Options:
     user_ordinals: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
     detect_custom_resolvers: bool = True
     hash_libraries: Tuple[str, ...] = ()
+    #: Path of the ordinal file (the 'Additional ordinal names' setting); read by :meth:`with_files`.
+    ordinal_file: str = ""
+
+    def with_files(self) -> "Options":
+        """These options with the ordinal file read (call it in a background task: the file may be large)."""
+        if not self.ordinal_file or self.user_ordinals:
+            return self
+        return dataclasses.replace(self, user_ordinals=_load_ordinal_file(self.ordinal_file))
 
     @property
     def apply_options(self) -> adapter.ApplyOptions:
@@ -289,15 +315,17 @@ class Options:
                                        hash_libraries=self.hash_libraries)
 
     @classmethod
-    def from_settings(cls, bv: Any = None) -> "Options":
+    def from_settings(cls, bv: Any = None, *, load_files: bool = True) -> "Options":
+        """The settings in effect for ``bv``.  With ``load_files=False`` the ordinal file is not read yet
+        (commands read it in their background task, see :meth:`with_files`)."""
         settings = bn.Settings()
 
-        def read(name: str, getter: str) -> Any:
+        def read(name: str, getter: str, resource: Any = bv) -> Any:
             # An unregistered key would make Binary Ninja return a type default (False, 0, ""), not ours.
             try:
                 if not settings.contains(_key(name)):
                     return _DEFAULTS[name]
-                return getattr(settings, getter)(_key(name), bv)
+                return getattr(settings, getter)(_key(name), resource)
             except Exception:  # API difference: fall back to the default
                 return _DEFAULTS[name]
 
@@ -318,7 +346,9 @@ class Options:
         specs, errors = parse_extra_resolvers(lines)
         for error in errors:
             adapter.log("warn", f"{_key('extraResolvers')}: {error}")
-        return cls(
+        # Read without the view: a path stored in a database (resource scope) must never be opened.
+        ordinal_file = str(read("ordinalFile", "get_string", None) or "").strip()
+        options = cls(
             min_confidence=confidence,
             rename_globals=bool(read("renameGlobals", "get_bool")),
             rename_locals=bool(read("renameLocals", "get_bool")),
@@ -334,12 +364,13 @@ class Options:
             type_call_sites=bool(read("typeCallSites", "get_bool")),
             table_max_gap=number("tableMaxGap", 0, 16),
             table_min_entries=number("tableMinEntries", 1, 64),
-            user_ordinals=_load_ordinal_file(str(read("ordinalFile", "get_string") or "").strip()),
             detect_custom_resolvers=bool(read("detectCustomResolvers", "get_bool")),
             hash_libraries=tuple(dict.fromkeys(str(line).strip() for line in
                                                (read("hashLibraries", "get_string_list") or [])
                                                if str(line).strip())),
+            ordinal_file=ordinal_file,
         )
+        return options.with_files() if load_files else options
 
 
 # --------------------------------------------------------------------------- helpers
@@ -354,7 +385,7 @@ def _view_key(bv: Any) -> int:
     return id(getattr(bv, "file", None) or bv)
 
 
-def _running(bv: Any) -> Optional["ResolveTask"]:
+def _running(bv: Any) -> Optional[Any]:
     with _RUNNING_LOCK:
         task = _RUNNING.get(_view_key(bv))
         if task is not None and getattr(task, "finished", False):
@@ -363,17 +394,67 @@ def _running(bv: Any) -> Optional["ResolveTask"]:
         return task
 
 
+def _release(task: Any) -> None:
+    """Forget ``task`` as the one working on its view (when it ends)."""
+    with _RUNNING_LOCK:
+        if _RUNNING.get(_view_key(task.bv)) is task:
+            _RUNNING.pop(_view_key(task.bv), None)
+
+
 def _tell(text: str, *, error: bool = False) -> None:
     adapter.log("error" if error else "info", text)
     if adapter.ui_enabled():
         adapter.show_message(MENU, text, error=error)
 
 
+BUSY_MESSAGE = "API Typer is still working on this view; wait for it to finish (or cancel it in the status bar)."
+
+
 def _busy(bv: Any) -> bool:
     if _running(bv) is not None:
-        _tell("API Typer is still working on this view; wait for it to finish (or cancel it in the status bar).")
+        _tell(BUSY_MESSAGE)
         return True
     return False
+
+
+def _on_main_thread(func: Callable[[], Any]) -> Any:
+    """Run ``func`` (a dialog) on the main thread from a background task and return its result."""
+    outcome: Dict[str, Any] = {}
+
+    def call() -> None:
+        try:
+            outcome["value"] = func()
+        except BaseException as exc:  # handed back to the task, which reports it
+            outcome["error"] = exc
+
+    bn.execute_on_main_thread_and_wait(call)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "value" not in outcome:
+        raise RuntimeError("the main thread did not show the dialog")
+    return outcome["value"]
+
+
+def _ask_yes_no(text: str) -> bool:
+    """A Yes/No question asked on the main thread (from a background task)."""
+    return bool(_on_main_thread(lambda: adapter.ask_yes_no(MENU, text)))
+
+
+def _stored_document(bv: Any) -> Optional[ResultDocument]:
+    """The results stored in ``bv``, or ``None`` (after telling the user) when there are none or they are
+    damaged."""
+    try:
+        document = adapter.load_results(bv)
+    except NewerVersionError as exc:
+        _tell(f"The stored results were written by a newer version of API Typer; update API Typer to use them "
+              f"({exc}).", error=True)
+        return None
+    except ParseError as exc:
+        _tell(f"The stored results are damaged: {exc}", error=True)
+        return None
+    if document is None:
+        _tell("No results stored yet: run 'Resolve APIs' first.")
+    return document
 
 
 def _function_names(bv: Any, document: ResultDocument) -> Dict[int, str]:
@@ -464,7 +545,7 @@ class ResolveTask(bn.BackgroundTaskThread):
         self.functions = list(functions) if functions is not None else None
         self.title = title or f"{MENU}: {_view_name(bv)}"
         self.scope = scope
-        self.options = options or Options.from_settings(bv)
+        self.options = options or Options.from_settings(bv, load_files=False)  # the files are read in run()
         self.analysis: Optional[adapter.Analysis] = None
         self.summary: Optional[adapter.ApplySummary] = None
         self.completed = False
@@ -486,9 +567,7 @@ class ResolveTask(bn.BackgroundTaskThread):
                 adapter.show_message(MENU, f"Resolution failed: {self.error}. The details are in the log.",
                                      error=True)
         finally:
-            with _RUNNING_LOCK:
-                if _RUNNING.get(_view_key(self.bv)) is self:
-                    _RUNNING.pop(_view_key(self.bv), None)
+            _release(self)
 
     def _wait_for_analysis(self) -> None:
         state = getattr(getattr(getattr(self.bv, "analysis_progress", None), "state", None), "name", "IdleState")
@@ -516,6 +595,9 @@ class ResolveTask(bn.BackgroundTaskThread):
         if self.functions is not None:
             try:
                 old = adapter.load_results(self.bv)
+            except NewerVersionError as exc:  # this build cannot merge into them
+                adapter.log("warn", f"replacing the stored results of a newer API Typer: {exc}")
+                old = None
             except ParseError as exc:
                 adapter.log("warn", f"replacing the damaged stored results: {exc}")
                 old = None
@@ -531,12 +613,12 @@ class ResolveTask(bn.BackgroundTaskThread):
             adapter.log("warn", f"could not store the results in the view: {exc}")
 
     def _run(self) -> None:
-        options = self.options
+        options = self.options = self.options.with_files()
         self._wait_for_analysis()
         analysis = adapter.analyze(self.bv, functions=self.functions, options=options.analysis_options,
                                    progress=self._report_progress, cancelled=self._is_cancelled)
         self.analysis = analysis
-        if analysis.cancelled:
+        if analysis.cancelled or self._is_cancelled():
             adapter.log("warn", "cancelled; nothing was annotated")
             return
         result = analysis.result
@@ -573,7 +655,49 @@ class ResolveTask(bn.BackgroundTaskThread):
         self.completed = True
 
 
-def _start(task: ResolveTask) -> Optional[ResolveTask]:
+class _CommandTask(bn.BackgroundTaskThread):
+    """The work of one command in the background (dialogs are shown on the main thread).
+
+    ``result`` holds what the command produced, ``None`` when it stopped early (nothing stored, a dialog
+    cancelled, the task cancelled).
+    """
+
+    #: Name used in the log when the command fails.
+    command = "command"
+
+    def __init__(self, bv: Any, progress: str) -> None:
+        super().__init__(f"{MENU}: {progress}", True)
+        self.bv = bv
+        self.result: Any = None
+        self.error: Optional[str] = None
+
+    def _is_cancelled(self) -> bool:
+        return bool(getattr(self, "cancelled", False))
+
+    def _stopped(self, what: str) -> bool:
+        """Whether the user cancelled the task (logged with what was not done)."""
+        if self._is_cancelled():
+            adapter.log("warn", f"cancelled; {what}")
+            return True
+        return False
+
+    def _work(self) -> Any:  # pragma: no cover - every command overrides it
+        raise NotImplementedError
+
+    def run(self) -> None:
+        try:
+            self.result = self._work()
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+            adapter.log("error", f"{self.command} failed: {exc}\n{traceback.format_exc()}")
+            if adapter.ui_enabled():
+                adapter.show_message(MENU, f"{exc} (details in the log)", error=True)
+        finally:
+            _release(self)
+
+
+def _start(task: Any) -> Optional[Any]:
+    """Start ``task`` unless another task is working on its view (that one must finish first)."""
     with _RUNNING_LOCK:
         current = _RUNNING.get(_view_key(task.bv))
         if current is not None and not getattr(current, "finished", False):
@@ -582,8 +706,7 @@ def _start(task: ResolveTask) -> Optional[ResolveTask]:
             busy = False
             _RUNNING[_view_key(task.bv)] = task
     if busy:
-        _tell("API Typer is already resolving APIs in this view; wait for that run to finish (or cancel it in "
-              "the status bar).")
+        _tell(BUSY_MESSAGE)
         return None
     task.start()
     return task
@@ -594,13 +717,16 @@ def _start(task: ResolveTask) -> Optional[ResolveTask]:
 
 def resolve_view(bv: Any) -> Optional[ResolveTask]:
     """Command: resolve every run-time API resolution reachable from the known resolver APIs."""
-    return _start(ResolveTask(bv, None, f"{MENU}: {_view_name(bv)}", "binary", Options.from_settings(bv)))
+    return _start(ResolveTask(bv, None, f"{MENU}: {_view_name(bv)}", "binary",
+                              Options.from_settings(bv, load_files=False)))
 
 
 def resolve_function(bv: Any, func: Any) -> Optional[ResolveTask]:
     """Command: resolve the calls in one function."""
-    return _start(ResolveTask(bv, [func], f"{MENU}: {func.name}", f"function {func.name} at {func.start:#x}",
-                              Options.from_settings(bv)))
+    name = str(func.name)
+    shown = name if len(name) <= MAX_SHOWN_NAME else name[:MAX_SHOWN_NAME] + "..."  # metadata text is limited
+    return _start(ResolveTask(bv, [func], f"{MENU}: {shown}", f"function {shown} at {func.start:#x}",
+                              Options.from_settings(bv, load_files=False)))
 
 
 def _picker_entries(bv: Any, query: str) -> List[Tuple[str, str, Optional[str]]]:
@@ -615,8 +741,41 @@ def _picker_entries(bv: Any, query: str) -> List[Tuple[str, str, Optional[str]]]
     return entries
 
 
-def name_pointer(bv: Any, address: int) -> Optional[str]:
-    """Command: fuzzy-search an API and assign its name and prototype to the pointer under the cursor."""
+class _NamePointerTask(_CommandTask):
+    """Rank the API names matching the query, let the user pick one and apply it (``result``: the name)."""
+
+    command = "name_pointer"
+
+    def __init__(self, bv: Any, target: adapter.PointerTarget, query: str, options: Options) -> None:
+        super().__init__(bv, f"finding APIs matching {query[:40]!r}")
+        self.target = target
+        self.query = query
+        self.options = options
+
+    def _work(self) -> Optional[str]:
+        query = self.query
+        entries = _picker_entries(self.bv, query)
+        if not entries:
+            _tell(f"No known API matches {query!r}.")
+            return None
+        labels = [label for label, _n, _m in entries]
+        choice = _on_main_thread(lambda: adapter.ask_choice(f"APIs matching {query!r} (module in brackets)", MENU,
+                                                            labels))
+        if choice is None or self._stopped("nothing was named"):
+            return None
+        _label, name, module = entries[choice]
+        summary = adapter.apply_manual_name(self.bv, self.target, name, module, options=self.options.apply_options)
+        outcome = "; ".join(summary.outcomes.values()) or summary.describe()
+        _tell(f"{self.target.description}: {outcome}.")
+        return name
+
+
+def name_pointer(bv: Any, address: int) -> Optional[_NamePointerTask]:
+    """Command: fuzzy-search an API and assign its name and prototype to the pointer under the cursor.
+
+    The candidate names are collected and ranked in a background task (the task's ``result`` is the name
+    applied, ``None`` when nothing was).
+    """
     if _busy(bv):
         return None
     target, problem = adapter.pointer_target(bv, address)
@@ -627,19 +786,7 @@ def name_pointer(bv: Any, address: int) -> Optional[str]:
                              f"{MENU}: name {target.description}")
     if not query:
         return None
-    entries = _picker_entries(bv, query)
-    if not entries:
-        _tell(f"No known API matches {query!r}.")
-        return None
-    choice = adapter.ask_choice(f"APIs matching {query!r} (module in brackets)", MENU, [label for label, _n, _m
-                                                                                       in entries])
-    if choice is None:
-        return None
-    _label, name, module = entries[choice]
-    summary = adapter.apply_manual_name(bv, target, name, module, options=Options.from_settings(bv).apply_options)
-    outcome = "; ".join(summary.outcomes.values()) or summary.describe()
-    _tell(f"{target.description}: {outcome}.")
-    return name
+    return _start(_NamePointerTask(bv, target, query, Options.from_settings(bv, load_files=False)))
 
 
 _ROLE_CHOICES = (
@@ -672,8 +819,10 @@ def treat_as_resolver(bv: Any, func: Any) -> Optional[str]:
         return None
     role = _ROLE_CHOICES[role_index][1]
     # addr= makes the entry match this function whatever it is called later; names the grammar cannot express
-    # (C++ operators, for example) are replaced by the address-based default name
-    label = func.name if is_plausible_symbol_name(str(func.name)) else f"sub_{func.start:x}"
+    # (C++ operators, for example) and names too long for a definition are replaced by the address-based
+    # default name
+    name = str(func.name)
+    label = name if is_plausible_symbol_name(name) and len(name) <= MAX_LABEL else f"sub_{func.start:x}"
     parts = [f"name={label}", f"addr={func.start:#x}"]
     if role == "hash":
         argument = adapter.ask_choice("Which argument is the hash?", MENU, _argument_choices(func))
@@ -756,143 +905,199 @@ def _result_report(bv: Any, title: str, document: ResultDocument, options: Optio
     return results_markdown(result, **kwargs), results_plaintext(result, **kwargs)
 
 
-def show_last_report(bv: Any) -> Optional[str]:
-    """Command: show the report of the results stored in this view."""
-    try:
-        document = adapter.load_results(bv)
-    except ParseError as exc:
-        _tell(f"The stored results are damaged: {exc}", error=True)
-        return None
-    if document is None:
-        _tell("No results stored yet: run 'Resolve APIs' first.")
-        return None
-    title = f"{MENU}: last results for {_view_name(bv)}"
-    markdown, plaintext = _result_report(bv, title, document, Options.from_settings(bv))
-    adapter.show_report(bv, title, markdown, plaintext)
-    return markdown
+class _ReportTask(_CommandTask):
+    """Rebuild and show the report of the stored results (``result``: the Markdown report)."""
+
+    command = "show_last_report"
+
+    def __init__(self, bv: Any, options: Options) -> None:
+        super().__init__(bv, "building the report of the stored results")
+        self.options = options
+
+    def _work(self) -> Optional[str]:
+        bv = self.bv
+        document = _stored_document(bv)
+        if document is None:
+            return None
+        title = f"{MENU}: last results for {_view_name(bv)}"
+        markdown, plaintext = _result_report(bv, title, document, self.options)
+        if self._stopped("the report is not shown"):
+            return None
+        adapter.show_report(bv, title, markdown, plaintext)
+        return markdown
 
 
-def export_results(bv: Any) -> Optional[str]:
+def show_last_report(bv: Any) -> Optional[_ReportTask]:
+    """Command: show the report of the results stored in this view (built in a background task)."""
+    return _start(_ReportTask(bv, Options.from_settings(bv, load_files=False)))
+
+
+class _ExportTask(_CommandTask):
+    """Write the stored results to the file the user chooses (``result``: its path)."""
+
+    command = "export_results"
+
+    def __init__(self, bv: Any) -> None:
+        super().__init__(bv, "exporting the stored results")
+
+    def _work(self) -> Optional[str]:
+        bv = self.bv
+        document = _stored_document(bv)
+        if document is None:
+            return None
+        scope = str(document.meta.get("scope") or "stored results")
+        stem = Path(_view_name(bv)).stem or "results"
+        prompt = f"Export API Typer results ({scope}, {len(document.resolved)} resolutions)"
+        path = _on_main_thread(lambda: adapter.ask_save_path(prompt, EXPORT_FILTER, f"{stem}.api-typer.json"))
+        if path is None or self._stopped("nothing was written"):
+            return None
+        lowered = path.lower()
+        if lowered.endswith(".csv"):
+            text = results_csv(document.resolved, names=_function_names(bv, document), outcomes=document.outcomes)
+        else:
+            if not lowered.endswith(".json"):
+                path += ".json"
+            text = dump_document(document)
+        Path(path).write_text(text, encoding="utf-8")
+        _tell(f"Wrote {len(document.resolved)} resolutions to {path}.")
+        return path
+
+
+def export_results(bv: Any) -> Optional[_ExportTask]:
     """Command: save the stored results as JSON (re-importable) or CSV (for a spreadsheet)."""
-    try:
-        document = adapter.load_results(bv)
-    except ParseError as exc:
-        _tell(f"The stored results are damaged: {exc}", error=True)
-        return None
-    if document is None:
-        _tell("No results stored yet: run 'Resolve APIs' first.")
-        return None
-    scope = str(document.meta.get("scope") or "stored results")
-    stem = Path(_view_name(bv)).stem or "results"
-    path = adapter.ask_save_path(f"Export API Typer results ({scope}, {len(document.resolved)} resolutions)",
-                                 EXPORT_FILTER, f"{stem}.api-typer.json")
-    if path is None:
-        return None
-    lowered = path.lower()
-    if lowered.endswith(".csv"):
-        text = results_csv(document.resolved, names=_function_names(bv, document), outcomes=document.outcomes)
-    else:
-        if not lowered.endswith(".json"):
-            path += ".json"
-        text = dump_document(document)
-    Path(path).write_text(text, encoding="utf-8")
-    _tell(f"Wrote {len(document.resolved)} resolutions to {path}.")
-    return path
+    return _start(_ExportTask(bv))
 
 
-def _confirm_import(bv: Any, document: ResultDocument, path: str) -> Optional[ResultDocument]:
-    """The document to apply after the identity check and the user's confirmation, or ``None``."""
-    verdict, explanation, delta = adapter.compare_identity(document.meta, adapter.view_identity(bv))
+def _confirm_import(bv: Any, document: ResultDocument, path: str,
+                    identity: Mapping[str, Any]) -> Optional[ResultDocument]:
+    """The document to apply after the identity check against ``identity`` (the view's, see
+    :func:`~.bn_adapter.view_identity`) and the user's confirmation, or ``None``."""
+    verdict, explanation, delta = adapter.compare_identity(document.meta, identity)
     count = len(document.resolved)
     if verdict == "different":
-        if not adapter.ask_yes_no(MENU, f"{explanation}\n\nApplying it would rename and retype unrelated "
-                                        f"addresses. Apply the {count} resolutions anyway?"):
+        if not _ask_yes_no(f"{explanation}\n\nApplying it would rename and retype unrelated addresses. Apply the "
+                           f"{count} resolutions anyway?"):
             adapter.log("warn", f"not applied: {explanation}")
             return None
     elif verdict == "rebased":
-        if not adapter.ask_yes_no(MENU, f"{explanation}\n\nMove every address by {delta:+#x} and apply the {count} "
-                                        f"resolutions?"):
+        if not _ask_yes_no(f"{explanation}\n\nMove every address by {delta:+#x} and apply the {count} resolutions?"):
             return None
         try:
             document = relocate_document(document, delta, pointer_size=adapter.pointer_size(bv))
         except ParseError as exc:
             _tell(f"Cannot use {path}: {exc}", error=True)
             return None
-    elif not adapter.ask_yes_no(MENU, f"{explanation}\n\nApply {count} resolutions from {Path(path).name} to "
-                                      f"{_view_name(bv)}? (Edit > Undo reverts it.)"):
+    elif not _ask_yes_no(f"{explanation}\n\nApply {count} resolutions from {Path(path).name} to {_view_name(bv)}? "
+                         f"(Edit > Undo reverts it.)"):
         return None
     return document
 
 
-def import_results(bv: Any) -> Optional[adapter.ApplySummary]:
-    """Command: apply results from a JSON file (written by 'Export Results...' or by hand)."""
+class _ImportTask(_CommandTask):
+    """Read, check and apply a results file (``result``: the :class:`~.bn_adapter.ApplySummary`)."""
+
+    command = "import_results"
+
+    def __init__(self, bv: Any, path: str, options: Options) -> None:
+        super().__init__(bv, f"applying {Path(path).name}")
+        self.path = path
+        self.options = options
+
+    def _work(self) -> Optional[adapter.ApplySummary]:
+        bv, path, options = self.bv, self.path, self.options
+        try:
+            source = Path(path)
+            if source.stat().st_size > MAX_DOCUMENT_BYTES:
+                raise ParseError(f"{source.name} is larger than {MAX_DOCUMENT_BYTES} bytes")
+            document = loads(source.read_bytes())
+        except (OSError, ParseError) as exc:
+            _tell(f"Cannot use {path}: {exc}", error=True)
+            return None
+        identity = adapter.view_identity(bv)  # hashes the whole file: once per import
+        checked = _confirm_import(bv, document, path, identity)
+        if checked is None or self._stopped("nothing was applied"):
+            return None
+        document = checked
+        self.progress = f"{MENU}: annotating {len(document.resolved)} resolutions from {Path(path).name}"
+        result = adapter.result_from_document(document)
+        tables = detect_pointer_table(result.resolved, pointer_size=adapter.pointer_size(bv),
+                                      min_entries=options.table_min_entries, max_gap=options.table_max_gap,
+                                      min_field_entries=1, aliases=document.alias_map)
+        summary = adapter.apply_results(bv, result, tables, options.apply_options)
+        meta = dict(document.meta)
+        meta.update({"tool": "api-typer", "version": __version__, "scope": f"imported from {Path(path).name}",
+                     "min_confidence": options.min_confidence, "applied": summary.describe(),
+                     "table_min_entries": options.table_min_entries, "table_max_gap": options.table_max_gap})
+        meta.update(identity)
+        imported = ResultDocument(result.resolved, result.wrappers, result.unresolved, meta,
+                                  outcomes=summary.outcomes, function_names=document.function_names,
+                                  stubs=result.stubs, call_targets=result.call_targets, notices=document.notices,
+                                  guidance=document.guidance, aliases=document.aliases)
+        try:
+            old = adapter.load_results(bv)
+        except ParseError:
+            old = None
+        stored = merge_documents(old, imported, meta=meta) if old is not None else imported
+        try:
+            adapter.store_document(bv, stored)
+        except Exception as exc:
+            adapter.log("warn", f"could not store the results in the view: {exc}")
+        adapter.log("info", f"applied {len(result.resolved)} resolutions from {path}: {summary.describe()}")
+        title = f"{MENU}: applied {Path(path).name}"
+        if options.show_report:
+            kwargs = dict(title=title, tables=tables, context=_context_lines(meta),
+                          min_confidence=options.min_confidence, names=_function_names(bv, imported),
+                          outcomes=summary.outcomes, notices=document.notices)
+            adapter.show_report(bv, title, results_markdown(result, **kwargs), results_plaintext(result, **kwargs))
+        else:
+            _tell(f"Applied {len(result.resolved)} resolutions from {Path(path).name}: {summary.describe()}.")
+        return summary
+
+
+def import_results(bv: Any) -> Optional[_ImportTask]:
+    """Command: apply results from a JSON file (written by 'Export Results...' or by hand).
+
+    The file is chosen here; it is read, checked against the view and applied in a background task.
+    """
     if _busy(bv):
         return None
     path = adapter.ask_open_path("Apply API Typer results", IMPORT_FILTER)
     if path is None:
         return None
-    try:
-        source = Path(path)
-        if source.stat().st_size > MAX_DOCUMENT_BYTES:
-            raise ParseError(f"{source.name} is larger than {MAX_DOCUMENT_BYTES} bytes")
-        document = loads(source.read_bytes())
-    except (OSError, ParseError) as exc:
-        _tell(f"Cannot use {path}: {exc}", error=True)
-        return None
-    document = _confirm_import(bv, document, path)
-    if document is None:
-        return None
-    options = Options.from_settings(bv)
-    result = adapter.result_from_document(document)
-    tables = detect_pointer_table(result.resolved, pointer_size=adapter.pointer_size(bv),
-                                  min_entries=options.table_min_entries, max_gap=options.table_max_gap,
-                                  min_field_entries=1, aliases=document.alias_map)
-    summary = adapter.apply_results(bv, result, tables, options.apply_options)
-    meta = dict(document.meta)
-    meta.update({"tool": "api-typer", "version": __version__, "scope": f"imported from {Path(path).name}",
-                 "min_confidence": options.min_confidence, "applied": summary.describe(),
-                 "table_min_entries": options.table_min_entries, "table_max_gap": options.table_max_gap})
-    meta.update(adapter.view_identity(bv))
-    imported = ResultDocument(result.resolved, result.wrappers, result.unresolved, meta, outcomes=summary.outcomes,
-                              function_names=document.function_names, stubs=result.stubs,
-                              call_targets=result.call_targets, notices=document.notices,
-                              guidance=document.guidance, aliases=document.aliases)
-    try:
-        old = adapter.load_results(bv)
-    except ParseError:
-        old = None
-    stored = merge_documents(old, imported, meta=meta) if old is not None else imported
-    try:
-        adapter.store_document(bv, stored)
-    except Exception as exc:
-        adapter.log("warn", f"could not store the results in the view: {exc}")
-    adapter.log("info", f"applied {len(result.resolved)} resolutions from {path}: {summary.describe()}")
-    title = f"{MENU}: applied {Path(path).name}"
-    if options.show_report:
-        kwargs = dict(title=title, tables=tables, context=_context_lines(meta), min_confidence=options.min_confidence,
-                      names=_function_names(bv, imported), outcomes=summary.outcomes, notices=document.notices)
-        adapter.show_report(bv, title, results_markdown(result, **kwargs), results_plaintext(result, **kwargs))
-    else:
-        _tell(f"Applied {len(result.resolved)} resolutions from {Path(path).name}: {summary.describe()}.")
-    return summary
+    return _start(_ImportTask(bv, path, Options.from_settings(bv, load_files=False)))
 
 
-def remove_annotations(bv: Any) -> Optional[adapter.RemovalSummary]:
+class _RemoveTask(_CommandTask):
+    """Count, confirm and remove what API Typer added (``result``: the :class:`~.bn_adapter.RemovalSummary`)."""
+
+    command = "remove_annotations"
+
+    def __init__(self, bv: Any) -> None:
+        super().__init__(bv, "removing annotations")
+
+    def _work(self) -> Optional[adapter.RemovalSummary]:
+        bv = self.bv
+        plan = adapter.planned_removal(bv)
+        if plan.total == 0:
+            _tell("API Typer has not changed this view (or its changes were already removed).")
+            return None
+        planned = plan.describe()[:-len(" removed")] if plan.describe().endswith(" removed") else plan.describe()
+        if not _ask_yes_no(f"Remove what API Typer added to {_view_name(bv)}?\n\nUp to: {planned}.\n\nNames and "
+                           f"types you changed since are kept, and the stored results stay available (Show Last "
+                           f"Report). Edit > Undo reverts the removal."):
+            return None
+        if self._stopped("nothing was removed"):
+            return None
+        summary = adapter.remove_annotations(bv)
+        _tell(f"API Typer annotations removed: {summary.describe()}.", error=bool(summary.errors))
+        return summary
+
+
+def remove_annotations(bv: Any) -> Optional[_RemoveTask]:
     """Command: remove the comments, names, types, call types and tags that API Typer added (one undo step)."""
     if _busy(bv):
         return None
-    plan = adapter.planned_removal(bv)
-    if plan.total == 0:
-        _tell("API Typer has not changed this view (or its changes were already removed).")
-        return None
-    planned = plan.describe()[:-len(" removed")] if plan.describe().endswith(" removed") else plan.describe()
-    if not adapter.ask_yes_no(MENU, f"Remove what API Typer added to {_view_name(bv)}?\n\nUp to: {planned}.\n\nNames "
-                                    f"and types you changed since are kept, and the stored results stay available "
-                                    f"(Show Last Report). Edit > Undo reverts the removal."):
-        return None
-    summary = adapter.remove_annotations(bv)
-    _tell(f"API Typer annotations removed: {summary.describe()}.", error=bool(summary.errors))
-    return summary
+    return _start(_RemoveTask(bv))
 
 
 def _safe(action: Callable[..., Any]) -> Callable[..., Any]:

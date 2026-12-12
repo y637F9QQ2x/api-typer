@@ -17,6 +17,13 @@ def registered(monkeypatch):
     return {command["name"].split("\\", 1)[1]: command for command in bn.PluginCommand.registered}
 
 
+def finished(task):
+    """What a command that works in a background task produced (the fake runs the task synchronously)."""
+    assert isinstance(task, bn.BackgroundTaskThread), task
+    assert task.can_cancel and task.started and task.finished
+    return task.result
+
+
 def set_setting(name, value):
     settings = bn.Settings()
     key = f"{plugin.SETTINGS_GROUP}.{name}"
@@ -147,7 +154,7 @@ def test_name_pointer_picker(registered):
     pe, _main = basic_pe()
     bn.queue_response("get_text_line_input", b"valloc")
     bn.queue_response("get_choice_input", 0)
-    assert registered["Name Pointer as API..."]["action"](pe.bv, pe.at(0x6600)) == "VirtualAlloc"
+    assert finished(registered["Name Pointer as API..."]["action"](pe.bv, pe.at(0x6600))) == "VirtualAlloc"
     assert pe.bv.get_symbol_at(pe.at(0x6600)).name == "VirtualAlloc"
     (_name, (prompt, title, choices)), = [p for p in bn.PROMPTS if p[0] == "get_choice_input"]
     assert choices[0].startswith("VirtualAlloc  (") and len(choices) <= plugin.PICKER_RESULTS
@@ -157,16 +164,16 @@ def test_name_pointer_picker(registered):
 def test_name_pointer_cancel_paths(registered):
     pe, _main = basic_pe()
     action = registered["Name Pointer as API..."]["action"]
-    assert action(pe.bv, pe.at(0x6600)) is None  # no text entered
+    assert action(pe.bv, pe.at(0x6600)) is None  # no text entered: no task is started
     bn.queue_response("get_text_line_input", b"zzzzqqqq")
-    assert action(pe.bv, pe.at(0x6600)) is None
+    assert finished(action(pe.bv, pe.at(0x6600))) is None
     assert any("No known API matches 'zzzzqqqq'" in text for _level, text, _logger in bn.LOG)
     bn.STATE["ui"] = True
     bn.queue_response("get_text_line_input", b"qqqqzzzz")
-    assert action(pe.bv, pe.at(0x6600)) is None and bn.MESSAGES
+    assert finished(action(pe.bv, pe.at(0x6600))) is None and bn.MESSAGES
     bn.queue_response("get_text_line_input", b"sleep")
     bn.queue_response("get_choice_input", None)
-    assert action(pe.bv, pe.at(0x6600)) is None and pe.bv.user_symbols == {}
+    assert finished(action(pe.bv, pe.at(0x6600))) is None and pe.bv.user_symbols == {}
 
 
 # --------------------------------------------------------------------------- stored results
@@ -175,62 +182,66 @@ def test_name_pointer_cancel_paths(registered):
 def test_show_last_report(registered):
     pe, _main = basic_pe()
     show = registered["Show Last Report"]["action"]
-    assert show(pe.bv) is None
+    assert finished(show(pe.bv)) is None
     assert any("No results stored yet" in text for _level, text, _logger in bn.LOG)
     registered["Resolve APIs"]["action"](pe.bv)
     bn.REPORTS.clear()
-    markdown = show(pe.bv)
+    markdown = finished(show(pe.bv))
     assert markdown.startswith("# API Typer: last results for loader.exe")
     # the re-shown report has the same header lines as the original one
     assert "- Scope: binary" in markdown and "## Pointer tables" in markdown
     assert "- Functions scanned: 1 (5 calls, 1 rounds)" in markdown and "- Applied: " in markdown
     assert bn.REPORTS[0][1] == "API Typer: last results for loader.exe"
     pe.bv.store_metadata(adapter.METADATA_RESULTS, '{"format": "api-typer-results", "version": 9}')
-    assert show(pe.bv) is None
-    assert any(level == "error" and "damaged" in text for level, text, _logger in bn.LOG)
+    assert finished(show(pe.bv)) is None
+    assert any(level == "error" and "written by a newer version of API Typer" in text and "version 9" in text
+               for level, text, _logger in bn.LOG)
+    pe.bv.store_metadata(adapter.METADATA_RESULTS, '{"format": "api-typer-results", "version": 0}')
+    assert finished(show(pe.bv)) is None
+    assert any(level == "error" and "damaged" in text and "version 0" in text for level, text, _logger in bn.LOG)
 
 
 def test_export_results(registered, tmp_path):
     pe, _main = basic_pe()
     export = registered["Export Results..."]["action"]
-    assert export(pe.bv) is None
+    assert finished(export(pe.bv)) is None
     registered["Resolve APIs"]["action"](pe.bv)
-    assert export(pe.bv) is None  # dialog cancelled
+    assert finished(export(pe.bv)) is None  # dialog cancelled
     target = tmp_path / "out"
     bn.queue_response("get_save_filename_input", str(target))
-    path = export(pe.bv)
+    path = finished(export(pe.bv))
     assert path == str(target) + ".json"
     assert loads((tmp_path / "out.json").read_text(encoding="utf-8")).resolved == \
         loads(pe.bv.query_metadata(adapter.METADATA_RESULTS)).resolved
     bn.queue_response("get_save_filename_input", str(tmp_path / "second.JSON"))
-    assert export(pe.bv).endswith("second.JSON")
+    assert finished(export(pe.bv)).endswith("second.JSON")
     pe.bv.store_metadata(adapter.METADATA_RESULTS, "{broken")
-    assert export(pe.bv) is None
+    assert finished(export(pe.bv)) is None
     assert any(level == "error" and "damaged" in text for level, text, _logger in bn.LOG)
 
 
 def test_import_results(registered, tmp_path, monkeypatch):
     pe, _main = basic_pe()
     apply_file = registered["Apply Results from File..."]["action"]
-    assert apply_file(pe.bv) is None
+    assert apply_file(pe.bv) is None  # no file chosen: no task is started
     document = tmp_path / "results.json"
     document.write_text(dumps([ResolvedAPI(1, "VirtualAlloc", "kernel32", 1.0, Dest.global_(pe.at(0x6700))),
                                ResolvedAPI(2, "VirtualFree", "kernel32", 1.0, Dest.global_(pe.at(0x6708)))]),
                         encoding="utf-8")
     bn.queue_response("get_open_filename_input", str(document))
-    summary = apply_file(pe.bv)
+    summary = finished(apply_file(pe.bv))
     assert summary.globals_named == 2 and summary.structs_defined == 1
     assert pe.bv.get_symbol_at(pe.at(0x6708)).name == "VirtualFree"
     assert loads(pe.bv.query_metadata(adapter.METADATA_RESULTS)).meta["scope"] == "imported from results.json"
     broken = tmp_path / "broken.json"
     broken.write_text(json.dumps({"format": "api-typer-results", "version": 1, "resolved": [{"call_site": -1}]}))
     bn.queue_response("get_open_filename_input", str(broken))
-    assert apply_file(pe.bv) is None
+    assert finished(apply_file(pe.bv)) is None
     bn.queue_response("get_open_filename_input", str(tmp_path / "missing.json"))
-    assert apply_file(pe.bv) is None
+    assert finished(apply_file(pe.bv)) is None
     monkeypatch.setattr(plugin, "MAX_DOCUMENT_BYTES", 10)
     bn.queue_response("get_open_filename_input", str(document))
-    assert apply_file(pe.bv) is None
+    assert finished(apply_file(pe.bv)) is None
     errors = [text for level, text, _logger in bn.LOG if level == "error" and text.startswith("Cannot use")]
     assert len(errors) == 3 and "larger than 10 bytes" in errors[-1]
 
@@ -238,7 +249,8 @@ def test_import_results(registered, tmp_path, monkeypatch):
 def test_command_failures_are_reported_in_the_ui(registered, monkeypatch):
     bn.STATE["ui"] = True
     monkeypatch.setattr(adapter, "load_results", lambda bv: (_ for _ in ()).throw(RuntimeError("kaboom")))
-    assert registered["Show Last Report"]["action"](bn.BinaryView(b"")) is None
+    task = registered["Show Last Report"]["action"](bn.BinaryView(b""))
+    assert finished(task) is None and task.error == "kaboom"
     assert bn.MESSAGES[-1][1] == "kaboom (details in the log)"
     assert registered["Show Last Report"]["is_valid"](None) is False
     assert registered["Name Pointer as API..."]["is_valid"](bn.BinaryView(b""), "0x10") is False

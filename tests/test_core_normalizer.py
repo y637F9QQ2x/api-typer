@@ -91,7 +91,7 @@ def test_suffix_helpers():
 def test_canonical_api_name_resolves_exact_aliases_only():
     assert canonical_api_name("ZwClose") == "NtClose"
     assert canonical_api_name("ZwCreateFile") == "NtCreateFile"
-    assert canonical_api_name("HeapAlloc") == "RtlAllocateHeap"
+    assert canonical_api_name("HeapAlloc") == "HeapAlloc"  # no export-forwarder aliases (see below)
     assert canonical_api_name("CreateFileW") == "CreateFileW"
     assert canonical_api_name("_GetProcAddress@8") == "GetProcAddress"
     assert canonical_api_name("?x@@YAXXZ") == "?x@@YAXXZ"
@@ -108,19 +108,13 @@ def test_alias_table_is_read_only_and_contains_the_documented_entries():
         ALIAS_TABLE["x"] = "y"  # type: ignore[index]
 
 
-# kernel32.dll export forwarders (export directory of kernel32.dll, Windows 10.0.26300, x86 and x64).
-@pytest.mark.parametrize("export,target", [
-    ("HeapAlloc", "RtlAllocateHeap"),
-    ("HeapReAlloc", "RtlReAllocateHeap"),
-    ("HeapSize", "RtlSizeHeap"),
-    ("EnterCriticalSection", "RtlEnterCriticalSection"),
-    ("ExitThread", "RtlExitUserThread"),
-    ("AddVectoredExceptionHandler", "RtlAddVectoredExceptionHandler"),
-    ("FlushProcessWriteBuffers", "NtFlushProcessWriteBuffers"),
-])
-def test_forwarder_aliases(export, target):
-    assert ALIAS_TABLE[export] == target
-    assert normalize_api_name(export) == normalize_api_name(target)
+def test_alias_table_holds_only_rule_based_entries():
+    # Nt/Zw pairs (documented by Microsoft) and pinned names only: no table extracted from a system DLL's
+    # export directory (such as kernel32's forwarders to ntdll) is bundled.
+    for alias, target in ALIAS_TABLE.items():
+        assert (alias.startswith("Zw") and target == "Nt" + alias[2:]) or alias == target, alias
+    for name in ("HeapAlloc", "EnterCriticalSection", "ExitThread", "AddVectoredExceptionHandler"):
+        assert name not in ALIAS_TABLE and canonical_api_name(name) == name
 
 
 def test_every_alias_shares_its_targets_family_key():

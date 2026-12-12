@@ -108,10 +108,36 @@ def test_legacy_form_points_to_the_keyed_form_for_cpp_names():
     "name=find_export, arg=2, module=1, module_enc=utf16",
     "name=h, role=hash, hash=2, module_hash=1, algo=crc32, case=lower, wide=yes, seed=0x10, xor=0x5a, arg=3",
     "name=sub_401000, addr=0x401000, arg=1",
+    "name=h, role=hash, hash=1, algo=ror13, ordinal=3, module=2, module_enc=ascii",
 ])
 def test_format_round_trip(line):
     spec = parse_extra_resolver(line)
     assert parse_extra_resolver(format_extra_resolver(spec)) == spec
+
+
+def test_format_keeps_the_ordinal_and_module_encoding_of_hash_resolvers():
+    spec = parse_extra_resolver("name=h, role=hash, hash=1, algo=ror13, ordinal=3, module=2, module_enc=ascii")
+    assert (spec.ordinal_index, spec.module_index, spec.module_encoding) == (2, 1, "ascii")
+    text = format_extra_resolver(spec)
+    assert "ordinal=3" in text and "module_enc=ascii" in text
+    assert parse_extra_resolver(text) == spec
+
+
+def test_address_bound_definitions_with_the_same_name_are_all_kept():
+    specs, errors = parse_extra_resolvers(["name=resolve, addr=0x1000, arg=1", "name=resolve, addr=0x2000, arg=2"])
+    assert not errors and len(specs) == 2
+    assert sorted(spec.address for spec in specs.values()) == [0x1000, 0x2000]
+    assert lookup_spec("resolve", specs).address == 0x1000  # a lookup by name finds the first one
+    # the same address again replaces its own entry
+    again, errors = parse_extra_resolvers(["name=resolve, addr=0x1000, arg=1", "name=resolve, addr=0x2000, arg=2",
+                                           "name=resolve, addr=0x2000, arg=1"])
+    assert len(again) == 2 and [spec.name_index for spec in again.values() if spec.address == 0x2000] == [0]
+    # a later definition without an address still replaces an earlier one, and says so
+    replaced, errors = parse_extra_resolvers(["name=resolve, addr=0x1000, arg=1", "name=resolve, arg=2"])
+    assert len(replaced) == 1 and replaced["resolve"].address is None
+    assert errors == ["the later definition of resolve replaces an earlier one"]
+    same, errors = parse_extra_resolvers(["my_gpa", "my_gpa"])  # repeating a definition is not an error
+    assert len(same) == 1 and not errors
 
 
 def test_format_round_trip_for_destructor_names():

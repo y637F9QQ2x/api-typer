@@ -1,4 +1,4 @@
-"""Counted-string decoding, CFString records, the new ordinal tables and user ordinal files."""
+"""Counted-string decoding, CFString records and user ordinal files."""
 
 import json
 import struct
@@ -6,7 +6,7 @@ import struct
 import pytest
 
 from api_typer.core.errors import LimitError, ParseError
-from api_typer.core.ordinals import KNOWN_ORDINALS, lookup_ordinal, parse_ordinal_file
+from api_typer.core.ordinals import lookup_ordinal, parse_ordinal_file
 from api_typer.core.reader import (
     MemoryImage,
     counted_buffer_offset,
@@ -68,16 +68,11 @@ def test_read_cfstring():
         read_cfstring(cfstring_image("x"), 0x1000, pointer_size=2)
 
 
-@pytest.mark.parametrize("module,ordinal,name", [
-    ("shell32", 155, "ILFree"), ("shell32", 18, "ILClone"), ("shell32", 680, "IsUserAnAdmin"),
-    ("shell32", 730, "RestartDialogEx"), ("shell32", 165, "SHCreateDirectory"),
-    ("shlwapi", 437, "IsOS"), ("shlwapi", 215, "SHAnsiToUnicode"), ("shlwapi", 176, "IUnknown_QueryService"),
-    ("comctl32", 17, "InitCommonControls"), ("comctl32", 410, "SetWindowSubclass"), ("comctl32", 328, "DPA_Create"),
-    ("comctl32", 236, "Str_SetPtrW"),
-])
-def test_new_ordinal_tables(module, ordinal, name):
-    assert lookup_ordinal(module + ".dll", ordinal) == name
-    assert KNOWN_ORDINALS[module][ordinal] == name
+def test_user_ordinal_file_names_ordinals():
+    # synthetic module and names: a user file names the ordinals of libraries the type libraries lack
+    tables = parse_ordinal_file(json.dumps({"DemoLib.dll": {"12": "DemoTwelve", "13": "Demo Thirteen"}}))
+    assert lookup_ordinal("demolib.dll", 12, tables) == "DemoTwelve"
+    assert lookup_ordinal("DEMOLIB", 13, tables) is None  # an implausible name is skipped
 
 
 def test_parse_ordinal_file():

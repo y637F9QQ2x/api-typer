@@ -9,9 +9,10 @@ Three levels of canonicalisation are provided:
   versions and ``@plt``-style suffixes.  MSVC C++ names (``?name@@...``)
   are kept verbatim.
 * :func:`canonical_api_name` additionally maps exact aliases of the same
-  function to one spelling: ``Zw*`` system-call stubs to ``Nt*`` and the
-  ``kernel32.dll`` exports that the DLL forwards to ``ntdll.dll`` (listed in
-  :data:`ALIAS_TABLE`).
+  function to one spelling: ``Zw*`` system-call stubs to ``Nt*`` (Microsoft,
+  "Using Nt and Zw Versions of the Native System Services Routines"; the
+  frequently resolved ones are listed in :data:`ALIAS_TABLE`, every other
+  ``Zw`` name is mapped by rule).
 * :func:`normalize_api_name` produces a *family key* for matching: it also
   drops character-set suffixes (``A``/``W``/``_A``/``_W``/``_UTF8``) and the
   ``Ex`` suffix, so ``CreateFileW``, ``_CreateFileA@28`` and
@@ -92,83 +93,6 @@ _NT_ZW_NAMES = (
     "WaitForSingleObject", "WriteFile", "WriteVirtualMemory",
 )
 
-# kernel32.dll exports that are export forwarders to ntdll.dll ("NTDLL.<name>").  Taken from the
-# export directories of the 32- and 64-bit kernel32.dll of Windows 10.0.26300 (both agree).
-_KERNEL32_FORWARDERS = {
-    "AcquireSRWLockExclusive": "RtlAcquireSRWLockExclusive",
-    "AcquireSRWLockShared": "RtlAcquireSRWLockShared",
-    "AddVectoredContinueHandler": "RtlAddVectoredContinueHandler",
-    "AddVectoredExceptionHandler": "RtlAddVectoredExceptionHandler",
-    "CancelThreadpoolIo": "TpCancelAsyncIoOperation",
-    "CloseThreadpool": "TpReleasePool",
-    "CloseThreadpoolCleanupGroup": "TpReleaseCleanupGroup",
-    "CloseThreadpoolCleanupGroupMembers": "TpReleaseCleanupGroupMembers",
-    "CloseThreadpoolIo": "TpReleaseIoCompletion",
-    "CloseThreadpoolTimer": "TpReleaseTimer",
-    "CloseThreadpoolWait": "TpReleaseWait",
-    "CloseThreadpoolWork": "TpReleaseWork",
-    "DecodePointer": "RtlDecodePointer",
-    "DecodeSystemPointer": "RtlDecodeSystemPointer",
-    "DeleteCriticalSection": "RtlDeleteCriticalSection",
-    "DisassociateCurrentThreadFromCallback": "TpDisassociateCallback",
-    "EncodePointer": "RtlEncodePointer",
-    "EncodeSystemPointer": "RtlEncodeSystemPointer",
-    "EnterCriticalSection": "RtlEnterCriticalSection",
-    "ExitThread": "RtlExitUserThread",
-    "FlushProcessWriteBuffers": "NtFlushProcessWriteBuffers",
-    "FreeLibraryWhenCallbackReturns": "TpCallbackUnloadDllOnCompletion",
-    "GetCurrentProcessorNumber": "RtlGetCurrentProcessorNumber",
-    "GetCurrentProcessorNumberEx": "RtlGetCurrentProcessorNumberEx",
-    "HeapAlloc": "RtlAllocateHeap",
-    "HeapReAlloc": "RtlReAllocateHeap",
-    "HeapSize": "RtlSizeHeap",
-    "InitOnceInitialize": "RtlRunOnceInitialize",
-    "InitializeConditionVariable": "RtlInitializeConditionVariable",
-    "InitializeCriticalSection": "RtlInitializeCriticalSection",
-    "InitializeSListHead": "RtlInitializeSListHead",
-    "InitializeSRWLock": "RtlInitializeSRWLock",
-    "InterlockedFlushSList": "RtlInterlockedFlushSList",
-    "InterlockedPopEntrySList": "RtlInterlockedPopEntrySList",
-    "InterlockedPushEntrySList": "RtlInterlockedPushEntrySList",
-    "InterlockedPushListSList": "RtlInterlockedPushListSList",
-    "InterlockedPushListSListEx": "RtlInterlockedPushListSListEx",
-    "IsThreadpoolTimerSet": "TpIsTimerSet",
-    "LeaveCriticalSection": "RtlLeaveCriticalSection",
-    "LeaveCriticalSectionWhenCallbackReturns": "TpCallbackLeaveCriticalSectionOnCompletion",
-    "LogUnexpectedCodepath": "RtlLogUnexpectedCodepath",
-    "QueryDepthSList": "RtlQueryDepthSList",
-    "ReleaseMutexWhenCallbackReturns": "TpCallbackReleaseMutexOnCompletion",
-    "ReleaseSRWLockExclusive": "RtlReleaseSRWLockExclusive",
-    "ReleaseSRWLockShared": "RtlReleaseSRWLockShared",
-    "ReleaseSemaphoreWhenCallbackReturns": "TpCallbackReleaseSemaphoreOnCompletion",
-    "RemoveVectoredContinueHandler": "RtlRemoveVectoredContinueHandler",
-    "RemoveVectoredExceptionHandler": "RtlRemoveVectoredExceptionHandler",
-    "ResolveDelayLoadedAPI": "LdrResolveDelayLoadedAPI",
-    "ResolveDelayLoadsFromDll": "LdrResolveDelayLoadsFromDll",
-    "RestoreLastError": "RtlRestoreLastWin32Error",
-    "RtlCaptureStackBackTrace": "RtlCaptureStackBackTrace",
-    "RtlZeroMemory": "RtlZeroMemory",
-    "SetCriticalSectionSpinCount": "RtlSetCriticalSectionSpinCount",
-    "SetEventWhenCallbackReturns": "TpCallbackSetEventOnCompletion",
-    "SetThreadpoolThreadMaximum": "TpSetPoolMaxThreads",
-    "SetThreadpoolTimer": "TpSetTimer",
-    "SetThreadpoolTimerEx": "TpSetTimerEx",
-    "SetThreadpoolWait": "TpSetWait",
-    "SetThreadpoolWaitEx": "TpSetWaitEx",
-    "StartThreadpoolIo": "TpStartAsyncIoOperation",
-    "SubmitThreadpoolWork": "TpPostWork",
-    "TryAcquireSRWLockExclusive": "RtlTryAcquireSRWLockExclusive",
-    "TryAcquireSRWLockShared": "RtlTryAcquireSRWLockShared",
-    "TryEnterCriticalSection": "RtlTryEnterCriticalSection",
-    "VerSetConditionMask": "VerSetConditionMask",
-    "WaitForThreadpoolIoCallbacks": "TpWaitForIoCompletion",
-    "WaitForThreadpoolTimerCallbacks": "TpWaitForTimer",
-    "WaitForThreadpoolWaitCallbacks": "TpWaitForWait",
-    "WaitForThreadpoolWorkCallbacks": "TpWaitForWork",
-    "WakeAllConditionVariable": "RtlWakeAllConditionVariable",
-    "WakeConditionVariable": "RtlWakeConditionVariable",
-}
-
 # Identity entries pin names: normalize_api_name() returns them unchanged.
 _PINNED_NAMES = (
     "RtlInitUnicodeString", "RtlInitAnsiString", "RtlInitString",
@@ -179,7 +103,6 @@ def _build_alias_table() -> Mapping[str, str]:
     table = {}
     for base in _NT_ZW_NAMES:
         table["Zw" + base] = "Nt" + base
-    table.update(_KERNEL32_FORWARDERS)
     for name in _PINNED_NAMES:
         table[name] = name
     return MappingProxyType(dict(sorted(table.items())))
@@ -295,7 +218,8 @@ def strip_ex_suffix(name: str) -> str:
 def canonical_api_name(name: Union[str, bytes]) -> str:
     """Undecorated name with exact aliases resolved.
 
-    ``ZwClose`` -> ``NtClose``, ``HeapAlloc`` -> ``RtlAllocateHeap``; charset and ``Ex`` suffixes are kept.
+    ``ZwClose`` -> ``NtClose``, ``__imp__GetProcAddress@8`` -> ``GetProcAddress``; charset and ``Ex``
+    suffixes are kept.
     """
     text = undecorate(name)
     if not text or len(text) > MAX_NAME_LEN or text.startswith("?"):

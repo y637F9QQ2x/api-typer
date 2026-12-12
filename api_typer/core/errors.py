@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["ApiTyperError", "LimitError", "ParseError"]
+__all__ = ["ApiTyperError", "LimitError", "NewerVersionError", "ParseError"]
 
 
 class ApiTyperError(Exception):
@@ -15,3 +15,7 @@ class ParseError(ApiTyperError, ValueError):
 
 class LimitError(ParseError):
     """Input exceeds one of the hard safety limits (sizes, counts, nesting depth)."""
+
+
+class NewerVersionError(ParseError):
+    """A stored document was written by a newer version of API Typer (a format version this build does not read)."""

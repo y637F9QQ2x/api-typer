@@ -30,6 +30,7 @@ from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .errors import LimitError, ParseError
+from .normalizer import canonical_module
 
 __all__ = [
     "ALGORITHMS",
@@ -235,9 +236,10 @@ def module_hash(spec: HashSpec, module: str) -> int:
         raise ValueError("module must be a non-empty string")
     if spec.uses_module:
         # block_api: every byte of the UTF-16 BaseDllName including the terminator, letters folded to upper case
+        # ("cmp al, 'a'; jl" is a signed comparison: bytes 0x80-0xFF are negative and stay as they are)
         value = 0
         for byte in (module + "\0").encode("utf-16-le", errors="replace"):
-            if byte >= 0x61:
+            if 0x61 <= byte < 0x80:
                 byte -= 0x20
             value = (_ror32(value, 13) + byte) & _M32
         return value
@@ -309,11 +311,9 @@ class HashIndex:
 
 
 def _canon(module: str) -> str:
-    text = module.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    for suffix in (".dll", ".so", ".dylib", ".exe", ".sys"):
-        if text.endswith(suffix):
-            return text[:-len(suffix)]
-    return text
+    """The module filter's key: the same canonical form the resolver gives traced modules
+    (``"libc.so.6"`` -> ``"libc"``, ``"KERNEL32.DLL"`` -> ``"kernel32"``)."""
+    return canonical_module(module)
 
 
 def parse_hash_spec(algorithm: str, *, case: str = "none", wide: bool = False, seed: Optional[str] = None,

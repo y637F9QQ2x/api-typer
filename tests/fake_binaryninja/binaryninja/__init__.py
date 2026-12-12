@@ -2,8 +2,10 @@
 
 Signatures follow the real API (checked against the Python sources of Binary
 Ninja at API revision 775c3b5e) so that a wrong argument list fails here as it
-would in the product; ``tests/test_api_conformance.py`` pins them.  Enum
-values are copied from the real ``enums.py``.
+would in the product; ``tests/test_api_conformance.py`` pins them.  Enum names
+and values match the real ``enums.py``.  The real API is Vector35's
+binaryninja-api (MIT license); this module reproduces only those interface
+names, signatures and values, and contains no code from it.
 
 Module-level lists record what the plugin did; ``_reset_all()`` clears every
 piece of shared state between tests.  Helpers that only exist for tests
@@ -19,7 +21,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-# --------------------------------------------------------------------------- enums (values copied from enums.py)
+# --------------------------------------------------------------------------- enums (values as in enums.py)
 
 
 class SymbolType(enum.IntEnum):
@@ -225,6 +227,7 @@ REPORTS: List[tuple] = []  # (view or None, title, contents, plaintext)
 PROMPTS: List[tuple] = []  # (function name, args)
 RESPONSES: Dict[str, List[Any]] = {}
 STATE: Dict[str, Any] = {"ui": False}
+MAIN_THREAD_CALLS: List[Callable[[], Any]] = []  # functions run through execute_on_main_thread_and_wait
 
 
 def queue_response(function: str, value: Any) -> None:
@@ -244,6 +247,7 @@ def _reset_all() -> None:
     REPORTS.clear()
     PROMPTS.clear()
     RESPONSES.clear()
+    MAIN_THREAD_CALLS.clear()
     STATE["ui"] = False
     PluginCommand.reset()
     Settings.reset()
@@ -506,6 +510,15 @@ class BackgroundTaskThread(BackgroundTask):
 
     def join(self, timeout: Optional[float] = None) -> None:
         return None
+
+
+# --------------------------------------------------------------------------- main thread
+
+
+def execute_on_main_thread_and_wait(func: Callable[[], Any]) -> None:
+    """Runs ``func`` right away: the fake runs every task synchronously on the test's thread."""
+    MAIN_THREAD_CALLS.append(func)
+    func()
 
 
 # --------------------------------------------------------------------------- interaction

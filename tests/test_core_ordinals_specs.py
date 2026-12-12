@@ -21,46 +21,35 @@ from api_typer.core.specs import (
 # --------------------------------------------------------------------------- ordinals
 
 
-# Export directories of ws2_32.dll / wsock32.dll / oleaut32.dll (x86 and x64, Windows 10.0.26300) and the
-# ordinal metadata of Binary Ninja's type libraries ({"9": "htons"} is also the API documentation's example).
-@pytest.mark.parametrize("module,ordinal,name", [
-    ("ws2_32", 1, "accept"), ("ws2_32", 3, "closesocket"), ("ws2_32", 4, "connect"), ("ws2_32", 9, "htons"),
-    ("ws2_32", 10, "ioctlsocket"), ("ws2_32", 11, "inet_addr"), ("ws2_32", 16, "recv"), ("ws2_32", 19, "send"),
-    ("ws2_32", 23, "socket"), ("ws2_32", 52, "gethostbyname"), ("ws2_32", 111, "WSAGetLastError"),
-    ("ws2_32", 115, "WSAStartup"), ("ws2_32", 116, "WSACleanup"), ("ws2_32", 151, "__WSAFDIsSet"),
-    ("wsock32", 10, "inet_addr"), ("wsock32", 12, "ioctlsocket"), ("wsock32", 1141, "AcceptEx"),
-    ("oleaut32", 2, "SysAllocString"), ("oleaut32", 6, "SysFreeString"), ("oleaut32", 8, "VariantInit"),
-    ("oleaut32", 9, "VariantClear"), ("oleaut32", 161, "LoadTypeLib"),
-])
-def test_known_ordinals(module, ordinal, name):
-    assert lookup_ordinal(module, ordinal) == name
-    assert lookup_ordinal(module.upper() + ".DLL", ordinal) == name
+#: Synthetic tables: the plugin bundles no ordinal tables, so every module and name here is made up.
+TABLES = {"demo": {1: "DemoOpen", 2: "DemoClose", 115: "DemoStart"}, "mylib": {7: "Seven"}}
 
 
-def test_ordinal_tables_are_read_only_and_conservative():
-    assert set(KNOWN_ORDINALS) == {"comctl32", "oleaut32", "shell32", "shlwapi", "ws2_32", "wsock32"}
-    # the alphabetical, linker-assigned ranges change between builds: never listed
-    assert not [o for o in KNOWN_ORDINALS["shell32"] if 255 <= o < 614]
-    assert not [o for o in KNOWN_ORDINALS["shlwapi"] if o >= 500]
-    assert not [o for o in KNOWN_ORDINALS["comctl32"] if 18 <= o < 100]
+@pytest.mark.parametrize("module,ordinal,name", [("demo", 1, "DemoOpen"), ("demo", 115, "DemoStart"),
+                                                 ("mylib", 7, "Seven")])
+def test_lookup_ordinal_in_supplied_tables(module, ordinal, name):
+    assert lookup_ordinal(module, ordinal, TABLES) == name
+    assert lookup_ordinal(module.upper() + ".DLL", ordinal, TABLES) == name
+    assert lookup_ordinal("C:\\x\\" + module + ".dll", ordinal, TABLES) == name
+
+
+def test_no_ordinal_tables_are_bundled():
+    # tables taken from vendor DLLs are not shipped: without supplied tables no ordinal is named
+    assert dict(KNOWN_ORDINALS) == {}
     with pytest.raises(TypeError):
         KNOWN_ORDINALS["x"] = {}  # type: ignore[index]
-    with pytest.raises(TypeError):
-        KNOWN_ORDINALS["ws2_32"][1] = "x"  # type: ignore[index]
-    # ws2_32 ordinals outside the Windows Sockets 1.1 set differ between builds: not listed
-    assert lookup_ordinal("ws2_32", 41) is None
-    assert all(name and isinstance(name, str) for table in KNOWN_ORDINALS.values() for name in table.values())
+    for module, ordinal in (("ws2_32", 115), ("wsock32", 1), ("oleaut32", 2), ("shell32", 155), ("shlwapi", 437),
+                            ("comctl32", 17)):
+        assert lookup_ordinal(module, ordinal) is None and lookup_ordinal(module, ordinal, {}) is None
 
 
-def test_lookup_ordinal_precedence_and_misses():
-    custom = {"ws2_32": {115: "Overridden"}, "mylib": {7: "Seven"}}
-    assert lookup_ordinal("ws2_32", 115, custom) == "Overridden"
-    assert lookup_ordinal("ws2_32", 116, custom) == "WSACleanup"
-    assert lookup_ordinal("MyLib.dll", 7, custom) == "Seven"
-    assert lookup_ordinal("ws2_32", 0) is None and lookup_ordinal("ws2_32", 0x10000) is None
-    assert lookup_ordinal(None, 115) is None and lookup_ordinal("ws2_32", True) is None  # type: ignore[arg-type]
-    assert lookup_ordinal("unknown", 1) is None
-    assert lookup_ordinal("ws2_32", 3, {"ws2_32": {3: ""}}) == "closesocket"
+def test_lookup_ordinal_misses():
+    assert lookup_ordinal("demo", 3, TABLES) is None and lookup_ordinal("unknown", 1, TABLES) is None
+    assert lookup_ordinal("demo", 0, TABLES) is None and lookup_ordinal("demo", 0x10000, TABLES) is None
+    assert lookup_ordinal(None, 1, TABLES) is None and lookup_ordinal("", 1, TABLES) is None
+    assert lookup_ordinal("demo", True, TABLES) is None  # type: ignore[arg-type]
+    for table in ({}, {1: ""}, {1: 5}):
+        assert lookup_ordinal("demo", 1, {"demo": table}) is None  # type: ignore[dict-item]
 
 
 def test_ordinal_placeholder():

@@ -26,8 +26,9 @@ class FakePE:
                 bn.TypeLibrary("ntdll.dll", prototypes(["NtClose", "RtlAllocateHeap"])),
                 bn.TypeLibrary("user32.dll", prototypes(["MessageBoxA"])),
                 bn.TypeLibrary("ws2_32.dll", prototypes(["WSAStartup"]),
-                               {"ordinals": "ordinals_10_0", "ordinals_10_0": {"115": "WSAStartup",
-                                                                                "41": "WSAAccept"}}),
+                               # synthetic ordinal metadata (made-up names), in Binary Ninja's layout
+                               {"ordinals": "ordinals_10_0", "ordinals_10_0": {"115": "DemoStartup",
+                                                                                "41": "DemoAccept"}}),
                 bn.TypeLibrary("mylib.dll", {}, {"ordinals": {"7": "MyExport", "8": "bad name"}}),
                 bn.TypeLibrary("broken.dll", {}, {"ordinals": ["not", "a", "table"]}),
             ]

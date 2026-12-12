@@ -51,7 +51,8 @@ def test_package_imports_are_relative(path):
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=lambda path: path.name)
 def test_core_has_no_mutable_module_state(path):
-    """Module-level names bound to dict/list/set displays must be private build inputs, never public state."""
+    """Module-level names, public or private, are never bound to dict/list/set containers (tables are wrapped
+    in MappingProxyType or frozenset); only ``__all__`` is a list."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     for node in tree.body:
         targets = []
@@ -61,12 +62,12 @@ def test_core_has_no_mutable_module_state(path):
             targets, value = [node.target], node.value
         else:
             continue
-        mutable = isinstance(value, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp))
+        mutable = isinstance(value, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)) or (
+            isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+            and value.func.id in ("dict", "list", "set", "bytearray", "defaultdict"))
         for target in targets:
             if mutable and isinstance(target, ast.Name):
-                assert target.id.startswith("_"), f"{path.name}: public mutable module state {target.id}"
-            if isinstance(node, ast.Global):  # pragma: no cover - ast.Global is not an assignment
-                raise AssertionError
+                assert target.id == "__all__", f"{path.name}:{node.lineno}: mutable module state {target.id}"
 
 
 def test_no_global_statements_in_core():

@@ -10,7 +10,7 @@ from api_typer.core.serialize import ResultDocument, dump_document, loads
 from test_adapter import basic_pe
 from test_adapter_apply_ext import context_pe
 from test_adapter_review import hash_pe
-from test_plugin import registered, set_setting  # noqa: F401  (fixture)
+from test_plugin import finished, registered, set_setting  # noqa: F401  (fixture)
 from views import FakePE
 
 README = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
@@ -40,7 +40,7 @@ def test_last_report_repeats_the_warnings_of_an_incomplete_run(registered, monke
     assert len(warnings) == 2 and "widening stopped after 1 rounds" in warnings[0]
     assert "search for hand-written resolvers stopped" in warnings[1]
     assert len(stored(pe).notices) == 2
-    markdown = registered["Show Last Report"]["action"](pe.bv)
+    markdown = finished(registered["Show Last Report"]["action"](pe.bv))
     assert [line for line in markdown.splitlines() if line.startswith("- Warning:")] == warnings
     plaintext = bn.REPORTS[-1][3]
     assert sum(line.startswith("Warning: ") for line in plaintext.splitlines()) == 2
@@ -57,7 +57,7 @@ def test_last_report_repeats_the_truncation_notice(registered, monkeypatch):
     monkeypatch.setattr(adapter, "analyze", limited)
     registered["Resolve APIs"]["action"](pe.bv)
     assert any("results are incomplete" in notice for notice in stored(pe).notices)
-    assert "results are incomplete" in registered["Show Last Report"]["action"](pe.bv)
+    assert "results are incomplete" in finished(registered["Show Last Report"]["action"](pe.bv))
 
 
 def test_run_notices_add_the_truncation_line_once():
@@ -74,7 +74,7 @@ def test_last_report_repeats_the_no_resolver_guidance(registered):
     pe.function(0x1000)
     registered["Resolve APIs"]["action"](pe.bv)
     assert stored(pe).guidance == (plugin.NO_SEEDS_GUIDANCE,)
-    markdown = registered["Show Last Report"]["action"](pe.bv)
+    markdown = finished(registered["Show Last Report"]["action"](pe.bv))
     assert "No calls to a known resolution API" in markdown and "Treat Function as Resolver..." in markdown
     function_run = basic_pe()
     registered["Resolve APIs in Current Function"]["action"](function_run[0].bv, function_run[1])
@@ -90,11 +90,11 @@ def test_last_report_shows_the_tables_of_the_run(registered):
     assert len(document.aliases) == 2
     assert (document.meta["table_min_entries"], document.meta["table_max_gap"]) == (2, 2)
     set_setting("tableMinEntries", 5)  # changed after the run
-    markdown = registered["Show Last Report"]["action"](pe.bv)
+    markdown = finished(registered["Show Last Report"]["action"](pe.bv))
     assert markdown.split("## Pointer tables", 1)[1] == after_run.split("## Pointer tables", 1)[1]
     pe2, _main = basic_pe()
     registered["Resolve APIs"]["action"](pe2.bv)  # stored with tableMinEntries = 5: no global table
-    assert "## Pointer tables" not in registered["Show Last Report"]["action"](pe2.bv)
+    assert "## Pointer tables" not in finished(registered["Show Last Report"]["action"](pe2.bv))
 
 
 def test_documents_without_table_settings_use_the_current_ones(registered):
@@ -102,9 +102,9 @@ def test_documents_without_table_settings_use_the_current_ones(registered):
     analysis = adapter.analyze(pe.bv)
     pe.bv.store_metadata(adapter.METADATA_RESULTS, dump_document(ResultDocument(
         analysis.result.resolved, meta={"scope": "binary", "table_min_entries": True, "table_max_gap": 99})))
-    assert "## Pointer tables" in registered["Show Last Report"]["action"](pe.bv)
+    assert "## Pointer tables" in finished(registered["Show Last Report"]["action"](pe.bv))
     set_setting("tableMinEntries", 3)
-    assert "## Pointer tables" not in registered["Show Last Report"]["action"](pe.bv)
+    assert "## Pointer tables" not in finished(registered["Show Last Report"]["action"](pe.bv))
 
 
 def test_imports_keep_the_report_sections(registered, tmp_path):
@@ -139,7 +139,7 @@ def test_hash_libraries_setting_and_report_line(registered):
     line = ("Hashes matched against the export names of 3 type libraries: amsi.dll, dbgcore.dll, kernel32.dll "
             "(Settings > API Typer > Hash libraries adds others)")
     assert f"- {line}" in bn.REPORTS[-1][2].replace("\\", "")
-    assert line in registered["Show Last Report"]["action"](pe.bv).replace("\\", "")
+    assert line in finished(registered["Show Last Report"]["action"](pe.bv)).replace("\\", "")
     assert plugin._hash_line({"hash_library_count": 1}) == ("Hashes matched against the export names of 1 type "
                                                              "library (Settings > API Typer > Hash libraries adds "
                                                              "others)")

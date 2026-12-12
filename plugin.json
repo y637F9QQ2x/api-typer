@@ -8,7 +8,7 @@
     "python3"
   ],
   "description": "Name and type runtime-resolved APIs automatically",
-  "longdescription": "",
+  "longdescription": "API Typer names and types the API pointers that a binary resolves at run time with `GetProcAddress`-style calls, so that `pfn = GetProcAddress(h, \"VirtualAlloc\"); pfn(...)` reads as `VirtualAlloc(...)` in the decompiler.\n\n## Features\n\n- Recognises `GetProcAddress`, `LdrGetProcedureAddress`, `dlsym`, `MmGetSystemRoutineAddress` and other resolution and loader APIs on Windows, Linux and macOS, plus the binary's own resolvers once declared: by name, by ordinal or by an API-name hash (ror13, crc32, djb2, sdbm, FNV, Jenkins one-at-a-time and variations).\n- Traces module handles from loader calls and reads API names from string constants, counted strings, stack strings and name tables walked in a loop.\n- Names and types global pointers and local variables, types indirect calls, adds comments and tags, and defines structures for pointer tables and context objects.\n- Detects wrapper functions and lazy-binding stubs.\n- Each run is one undo step; names you chose are never overwritten, and Remove Annotations takes API Typer's changes out again.\n- Stores the results in the view; exports them as JSON or CSV and applies a JSON file to another copy of the binary after checking that it matches.\n\n## Usage\n\nChoose **Plugins > API Typer > Resolve APIs** for the whole binary or **Resolve APIs in Current Function** for one function. The other commands in the same menu are Name Pointer as API..., Treat Function as Resolver..., Show Last Report, Export Results..., Apply Results from File... and Remove Annotations.... The settings are under **Settings > API Typer**.\n\nAPI Typer is a modest, independent helper that follows the public PE/ELF export and loader documentation and the published descriptions of the hash functions. It is grateful to the earlier tools credited in its README (FLARE's shellcode_hashes, OALabs HashDB, ApiScout, Metasploit's block_api) and is not affiliated with or endorsed by their authors. It uses no network and collects no telemetry.",
   "license": {
     "name": "MIT",
     "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
@@ -24,7 +24,7 @@
     "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
   },
   "dependencies": {},
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Kazuma Matsumoto",
   "minimumbinaryninjaversion": 10601
 }

@@ -73,13 +73,12 @@ functions* setting (see below).
   `wide=yes` (hash the UTF-16 name), `seed=` and `xor=` (a key the sample XORs its constants with); a
   separate module-hash argument (`module_hash=`) selects the module.
 - **Ordinals**: `GetProcAddress(h, (LPCSTR)115)` and `LdrGetProcedureAddress(h, NULL, 115, ...)`.
-  Ordinals are named from the *Additional ordinal names* file, the `ordinals` metadata of the
-  platform's type libraries, then built-in tables for `ws2_32` (the fixed Windows Sockets 1.1
-  ordinals), `wsock32`, `oleaut32`, and the explicitly numbered named exports of `shell32`,
-  `shlwapi` and `comctl32` (x0.9). Ordinals resolved in the main module (`GetModuleHandle(NULL)`)
-  are named from the binary's own exports. An ordinal without a known name becomes
-  `Ordinal_<module>_<n>` with a confidence of at most 0.5, so at the default *Minimum confidence*
-  (0.6) it is only reported, not applied.
+  Ordinals are named from the *Additional ordinal names* file, then from the `ordinals` metadata of
+  the view's and the platform's type libraries where Binary Ninja provides it (x0.9); no ordinal
+  tables are bundled (see *Limitations*). Ordinals resolved in the main module
+  (`GetModuleHandle(NULL)`) are named from the binary's own exports. An ordinal without a known name
+  becomes `Ordinal_<module>_<n>` with a confidence of at most 0.5, so at the default *Minimum
+  confidence* (0.6) it is only reported, not applied.
 - **Modules** are traced from loader calls to the resolver: through call results, global variables,
   fields of context structures (`ctx->hK32 = LoadLibraryA(...)`, also across the init functions a
   caller passes the same object to), local variables and out-parameters (`LdrLoadDll(..., &h)`,
@@ -146,20 +145,37 @@ object filled by several init functions (`init_k32(ctx); init_ntdll(ctx);`) give
 base symbol becomes `g_api_table_<address>`), and to the globals, variables and parameters that point
 to the object, so that the decompiler shows `ctx->VirtualAlloc(...)`.
 
+## Installation
+
+- **Extension Manager:** `Plugins > Manage Extensions`, search for `API Typer` and install it (once it
+  is listed there).
+- **Manually:** clone or unpack this repository into the Binary Ninja user plugin folder
+  (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/api-typer
+  ```
+
+Requires Binary Ninja build 10601 or newer with Python 3. There are no Python dependencies outside the
+standard library.
+
 ## Commands
 
-All commands are in the **API Typer** menu (and in the right-click menu where they apply).
+All commands are in the **Plugins > API Typer** menu (and in the right-click menu where they apply).
+Their work runs in a background task that can be cancelled in the status bar (their dialogs are shown
+on the main thread); one task works on a view at a time, and a command started while another one works
+on the same view is refused with a message.
 
 | Command | What it does |
 |---|---|
-| Resolve APIs | Scan the binary (in the background, after Binary Ninja's analysis has finished), apply the results and show a report. Only one run per view at a time. |
-| Resolve APIs in Current Function | The same for the calls in one function. Its callees are scanned too (up to the wrapper depth) so that wrappers it calls are recognised; its own call sites are annotated, and so are the wrappers they go through (comments, names). The stored results of earlier runs are updated with this function's entries, not replaced. |
-| Name Pointer as API... | Fuzzy-search an API (`valloc` finds `VirtualAlloc`) and apply its name and prototype. On data the pointer slot is named; on an instruction the global it calls through, loads or stores, the variable it calls through or assigns, or -- for a call through a computed pointer -- the call's type. Code bytes are never turned into data. The choices show the module (`VirtualAlloc  (kernel32.dll)`), and the prototype comes from that module. |
-| Treat Function as Resolver... | Declare the current function as a resolver by name (like `GetProcAddress`), by hash, or as a module loader: answer which arguments hold the name/hash and the module, and the entry is added to *Additional resolver functions* for this file (bound to the function's address, so a later rename does not break it). Offers to run *Resolve APIs* right away. |
-| Show Last Report | Show the results stored in the view: the same report as after the run, with its warnings (an incomplete scan, the round or time limits), its advice and its pointer tables (grouped with that run's table settings and merged objects). After *Resolve APIs in Current Function* the stored results combine the runs. |
-| Export Results... | Save the stored results as JSON (to apply them elsewhere; the default name is `<binary>.api-typer.json`) or, with a `.csv` name, as a table (call site, function, module, API, confidence, destination, resolver, result, notes). |
-| Apply Results from File... | Apply resolutions from such a JSON file. The file records the binary it was made for (SHA-256, size, image base): a file made for another binary is only applied after an explicit Yes, a rebased copy of the same binary is relocated by the base difference, and every import asks for confirmation. The report of the applied resolutions follows; the entries are merged into the stored results. |
-| Remove Annotations... | Remove the comments, names, types, call types, structure types and tags that API Typer added (one undo step, after a confirmation). Names and types changed by the user since are kept: names are compared by text, and the types of globals, variables, parameters, call sites and structures with a fingerprint recorded when API Typer set them (records of earlier builds have no fingerprint: there the types of globals and structures are compared by kind, variables and parameters by name only, and call types are reset). Prototypes given to stub functions stay (Binary Ninja cannot restore the previous function type). The stored results stay available. |
+| Plugins > API Typer > Resolve APIs | Scan the binary (after Binary Ninja's analysis has finished), apply the results and show a report. |
+| Plugins > API Typer > Resolve APIs in Current Function | The same for the calls in one function. Its callees are scanned too (up to the wrapper depth) so that wrappers it calls are recognised; its own call sites are annotated, and so are the wrappers they go through (comments, names). The stored results of earlier runs are updated with this function's entries, not replaced. |
+| Plugins > API Typer > Name Pointer as API... | Fuzzy-search an API (`valloc` finds `VirtualAlloc`) and apply its name and prototype. On data the pointer slot is named; on an instruction the global it calls through, loads or stores, the variable it calls through or assigns, or -- for a call through a computed pointer -- the call's type. Code bytes are never turned into data. The choices show the module (`VirtualAlloc  (kernel32.dll)`), and the prototype comes from that module. |
+| Plugins > API Typer > Treat Function as Resolver... | Declare the current function as a resolver by name (like `GetProcAddress`), by hash, or as a module loader: answer which arguments hold the name/hash and the module, and the entry is added to *Additional resolver functions* for this file (bound to the function's address, so a later rename does not break it; a function name longer than 256 characters is written as `sub_<address>`). Offers to run *Resolve APIs* right away. |
+| Plugins > API Typer > Show Last Report | Show the results stored in the view: the same report as after the run, with its warnings (an incomplete scan, the round or time limits), its advice and its pointer tables (grouped with that run's table settings and merged objects). After *Resolve APIs in Current Function* the stored results combine the runs. |
+| Plugins > API Typer > Export Results... | Save the stored results as JSON (to apply them elsewhere; the default name is `<binary>.api-typer.json`) or, with a `.csv` name, as a table (call site, function, module, API, confidence, destination, resolver, result, notes). |
+| Plugins > API Typer > Apply Results from File... | Apply resolutions from such a JSON file. The file records the binary it was made for (SHA-256, size, image base): a file made for another binary is only applied after an explicit Yes, a rebased copy of the same binary is relocated by the base difference, and every import asks for confirmation. The report of the applied resolutions follows; the entries are merged into the stored results. |
+| Plugins > API Typer > Remove Annotations... | Remove the comments, names, types, call types, structure types and tags that API Typer added (one undo step, after a confirmation). Names and types changed by the user since are kept: names are compared by text, and the types of globals, variables, parameters, call sites and structures with a fingerprint recorded when API Typer set them (records of earlier builds have no fingerprint: there the types of globals and structures are compared by kind, variables and parameters by name only, and call types are reset). Prototypes given to stub functions stay (Binary Ninja cannot restore the previous function type). The stored results stay available. |
 
 ### The report
 
@@ -172,7 +188,8 @@ threshold (...)`, `comment only (...)` with the reason, `destination not found (
 Further sections: wrapper functions, lazy-binding stubs, pointer tables (as C), unresolved resolver
 calls with the reason, possible custom resolvers, and functions that could not be scanned (Binary
 Ninja skipped them, no IL). Warnings say when a run was incomplete (the 20,000-function limit, the
-6-round widening limit, the time limit of the custom-resolver search). When the binary calls no
+250,000-call-site limit, the 6-round widening limit, the time limit of the custom-resolver search).
+When the binary calls no
 known resolution API, the report says so and explains how to declare the binary's own resolver.
 
 Fuzzy ranking: exact match, then case-insensitive match, then same API family (`CreateFile` ~
@@ -181,26 +198,26 @@ word-start and contiguity bonuses with a length penalty.
 
 ## Settings
 
-| Key | Default | Meaning |
-|---|---|---|
-| `api_typer.minConfidence` | 0.6 | Minimum confidence for applying a result. |
-| `api_typer.renameGlobals` | true | Name and type global pointer slots. |
-| `api_typer.renameLocals` | true | Name and type local variables holding a pointer. |
-| `api_typer.applyTypes` | true | Apply prototypes from the type libraries. |
-| `api_typer.typeCallSites` | true | Give the API's prototype to indirect calls through pointers that could not be named. |
-| `api_typer.addComments` | true | Comment call sites (resolved and unresolved) and wrapper functions. |
-| `api_typer.addTags` | true | Tag resolved and unresolved call sites. |
-| `api_typer.renameWrappers` | true | Rename wrappers and stubs that still have the default `sub_...` name, type wrapper name parameters and stub prototypes. |
-| `api_typer.structMode` | `types` | `off`, `types` or `apply` for pointer tables and context structures. |
-| `api_typer.tableMaxGap` | 2 | Unresolved slots allowed between two pointers of one global table. |
-| `api_typer.tableMinEntries` | 2 | Fewest pointers that make a global table (fields of one object always make a structure). |
-| `api_typer.maxWrapperDepth` | 4 | Wrapper levels followed (0 disables wrapper detection). |
-| `api_typer.namePrefix` | empty | Prefix for applied names (for example `p_`). |
-| `api_typer.extraResolvers` | empty | The binary's own resolvers, see below. Read at the start of each run. |
-| `api_typer.ordinalFile` | empty | JSON file `{"module.dll": {"ordinal": "Name", ...}}` with names for ordinals (MFC or Visual Basic runtimes, private DLLs); takes precedence over the built-in tables. |
-| `api_typer.hashLibraries` | empty | Further platform type libraries searched for hash matches (`amsi.dll`, `ntoskrnl.exe`, ...), or `*` for all. |
-| `api_typer.detectCustomResolvers` | true | List likely hand-written resolvers in the report of a whole-binary run. |
-| `api_typer.showReport` | true | Show a report after each run. |
+| Key | Title | Default | Meaning |
+|---|---|---|---|
+| `api_typer.minConfidence` | Minimum confidence | 0.6 | Minimum confidence for applying a result. |
+| `api_typer.renameGlobals` | Name global pointers | true | Name and type global pointer slots. |
+| `api_typer.renameLocals` | Name local variables | true | Name and type local variables holding a pointer. |
+| `api_typer.applyTypes` | Apply prototypes | true | Apply prototypes from the type libraries. |
+| `api_typer.typeCallSites` | Type indirect calls | true | Give the API's prototype to indirect calls through pointers that could not be named. |
+| `api_typer.addComments` | Add comments | true | Comment call sites (resolved and unresolved) and wrapper functions. |
+| `api_typer.addTags` | Add tags | true | Tag resolved and unresolved call sites. |
+| `api_typer.renameWrappers` | Rename wrapper and stub functions | true | Rename wrappers and stubs that still have the default `sub_...` name, type wrapper name parameters and stub prototypes. |
+| `api_typer.structMode` | Pointer tables | `types` | `off`, `types` or `apply` for pointer tables and context structures. |
+| `api_typer.tableMaxGap` | Pointer table gaps | 2 | Unresolved slots allowed between two pointers of one global table. |
+| `api_typer.tableMinEntries` | Minimum global table size | 2 | Fewest pointers that make a global table (fields of one object always make a structure). |
+| `api_typer.maxWrapperDepth` | Maximum wrapper depth | 4 | Wrapper levels followed (0 disables wrapper detection). |
+| `api_typer.namePrefix` | Name prefix | empty | Prefix for applied names (for example `p_`). |
+| `api_typer.extraResolvers` | Additional resolver functions | empty | The binary's own resolvers, see below. Read at the start of each run. |
+| `api_typer.ordinalFile` | Additional ordinal names | empty | JSON file `{"module.dll": {"ordinal": "Name", ...}}` with names for ordinals (MFC or Visual Basic runtimes, private DLLs, or any library whose type library has no ordinal names); takes precedence over the type libraries' ordinal metadata. A user setting only: a path stored in a project or in a database is ignored, and only a regular file of at most 16 MiB is read. |
+| `api_typer.hashLibraries` | Hash libraries | empty | Further platform type libraries searched for hash matches (`amsi.dll`, `ntoskrnl.exe`, ...), or `*` for all. |
+| `api_typer.detectCustomResolvers` | Look for hand-written resolvers | true | List likely hand-written resolvers in the report of a whole-binary run. |
+| `api_typer.showReport` | Show report | true | Show a report after each run. |
 
 ### Additional resolver functions
 
@@ -236,8 +253,20 @@ function's current name or symbol (rename an auto-named `sub_401000` first, or b
 - Only variables whose every value is the resolved pointer are renamed; the order of the prototype
   lookup is: the module's type library, the view's type libraries, any platform library that has
   the name, then a function of the binary with that name.
-- Very large functions (more than 20,000 basic blocks) are matched in address order instead of with
-  the control-flow graph.
+- Very large functions (more than 20,000 basic blocks), and control flow too irregular for the
+  reaching-definitions pass to settle within its work budget, are matched in address order instead of
+  with the control-flow graph.
+- A whole-binary run stops collecting call sites at 250,000 (the report says so) and resolves the ones
+  collected.
+- No ordinal tables are bundled. An ordinal gets a name only from the *Additional ordinal names*
+  file, from the `ordinals` metadata of Binary Ninja's type libraries or from the binary's own
+  exports; any other ordinal is reported as `Ordinal_<module>_<n>`. Earlier releases carried tables
+  taken from the export directories of Windows DLLs; they were removed because the licence status of
+  data extracted from those files is uncertain. A user file can supply such names where needed.
+- For the same reason no list of export forwarders is bundled: a `kernel32` export that Windows
+  forwards to `ntdll` (`HeapAlloc` and `RtlAllocateHeap`, for example) counts as a different API from
+  its target. Only the `Zw*` / `Nt*` pairs, which Microsoft documents as the same routines, are treated
+  as one API.
 
 ## Results format
 
@@ -248,6 +277,34 @@ what was applied per resolution, the function names, stubs, typed call sites, sk
 custom-resolver candidates, the run's warnings and advice, the objects merged into one pointer table
 and the identity of the binary. Input documents are size-, depth- and
 type-checked; malformed documents are rejected with an error message.
+
+## Prior art
+
+Resolving and labelling dynamically resolved APIs is a long-established technique, and API Typer owes
+much to the people who worked on it before and shared their work openly. With sincere thanks to them:
+
+- [FLARE IDA](https://github.com/mandiant/flare-ida) by the Mandiant FLARE team (Apache-2.0) includes
+  `shellcode_hashes`, an IDA Pro plugin that searches a database of precalculated API-name hashes.
+- [HashDB](https://github.com/OALabs/hashdb) by OALabs (Apache-2.0) is a community collection of the
+  hash algorithms that malware uses, behind a lookup service; [hashdb_bn](https://github.com/cxiao/hashdb_bn)
+  by cxiao (BSD-3-Clause) brings that service to Binary Ninja. HashDB covers far more algorithms than
+  the twelve API Typer implements, so it is the place to look for one that API Typer does not know.
+- [ApiScout](https://github.com/danielplohmann/apiscout) by Daniel Plohmann (BSD-2-Clause) recovers
+  Windows API references in memory dumps by matching addresses against a database of DLL exports.
+- The `ror13` hash is described in skape's paper "Understanding Windows Shellcode" (2003), and
+  `ror13_module` follows the `block_api` routine by Stephen Fewer in the
+  [Metasploit Framework](https://github.com/rapid7/metasploit-framework) (Rapid7, BSD-3-Clause). The
+  other hash functions (CRC-32; FNV by Glenn Fowler, Landon Curt Noll and Kiem-Phong Vo; Bob Jenkins'
+  one-at-a-time hash; djb2; sdbm) are implemented from their published descriptions.
+- Prototypes, export names and ordinal names come from the type libraries that ship with
+  [Binary Ninja](https://binary.ninja/) (Vector35); API Typer reads them at run time and bundles none.
+
+API Typer is a modest, independent helper that covers part of this ground inside Binary Ninja: it
+works on the call sites of `GetProcAddress`-style resolvers in Binary Ninja's MLIL and names and types
+the pointers they return, matching hash constants locally against the export names of the type
+libraries. It is not affiliated with or endorsed by the authors or organisations named above.
+No code from these projects is used; this implementation follows the public PE/ELF export and loader
+documentation.
 
 ## Development
 
@@ -260,13 +317,34 @@ api-typer/
   tests/                   pytest suite; tests/fake_binaryninja is an offline stand-in for the API
 ```
 
-Run the tests with `python -m pytest tests/` from the repository root (no Binary Ninja needed). The
-fake API's signatures are pinned to the real API by `tests/test_api_conformance.py`; every parser is
-fuzzed with 2000+ seeded iterations in `tests/test_core_fuzz.py`; the hash algorithms are checked
-against published test vectors. The built-in ordinal tables were taken from the export directories
-of the 32- and 64-bit DLLs of Windows 10.0.26300 (only entries on which both agree, inside the
-explicitly numbered ranges). The plugin does not use the network and collects no telemetry.
+Run the tests from the repository root (no Binary Ninja needed), as CI does:
+
+```
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
+```
+
+The last command fails when the line and branch coverage of `api_typer/core/` drops below 90%. The
+fake API's signatures are pinned by `tests/test_api_conformance.py`, which also compares them with the
+Python sources of a local Binary Ninja when one is found (and is skipped otherwise, as on CI); every
+parser is fuzzed with 2000+ seeded iterations in `tests/test_core_fuzz.py`; the hash algorithms are
+checked against published test vectors.
+
+| Variable | Effect |
+|---|---|
+| `BN_PYTHON_DIR` | The `python` directory of the Binary Ninja installation that `tests/test_api_conformance.py` compares the fake API with (default: the usual install locations). |
+| `API_TYPER_PERF=1` | Runs the wall-clock benchmark of the JSON pre-check (no regular-expression call over 100 ms on a 16 MiB document). |
+
+The tests use synthetic data only (generated by the tests themselves); the hash test vectors are values
+of the published algorithms. The plugin does not use the network and collects no telemetry.
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+The plugin bundles no third-party code or data. For its tests, `tests/fake_binaryninja` reproduces the
+names, signatures and enum values of the parts of the Binary Ninja Python API
+([binaryninja-api](https://github.com/Vector35/binaryninja-api), Vector35, MIT license) that the plugin
+uses, so that the tests run without Binary Ninja; it is written for these tests and contains no code
+from that API.
+
+MIT, see [LICENSE](LICENSE).

@@ -351,7 +351,7 @@ def _parse_legacy(line: str, text: str) -> ResolverSpec:
 
 
 # key=value form: canonical key -> accepted spellings (compared without '_' and '-', case-insensitively)
-_KEYS = {
+_KEYS = MappingProxyType({
     "name": ("name", "function", "func"),
     "role": ("role", "kind"),
     "arg": ("arg", "namearg", "nameindex"),
@@ -369,12 +369,12 @@ _KEYS = {
     "seed": ("seed",),
     "xor": ("xor",),
     "addr": ("addr", "address"),
-}
-_KEY_LOOKUP = {spelling: key for key, spellings in _KEYS.items() for spelling in spellings}
-_ROLE_WORDS = {"resolve": ROLE_RESOLVE, "resolver": ROLE_RESOLVE, "load": ROLE_LOAD, "loader": ROLE_LOAD,
-               "hash": "hash"}
-_TRUE = {"1", "yes", "true", "on"}
-_FALSE = {"0", "no", "false", "off", ""}
+})
+_KEY_LOOKUP = MappingProxyType({spelling: key for key, spellings in _KEYS.items() for spelling in spellings})
+_ROLE_WORDS = MappingProxyType({"resolve": ROLE_RESOLVE, "resolver": ROLE_RESOLVE, "load": ROLE_LOAD,
+                                "loader": ROLE_LOAD, "hash": "hash"})
+_TRUE = frozenset({"1", "yes", "true", "on"})
+_FALSE = frozenset({"0", "no", "false", "off", ""})
 
 
 def _split_items(line: str, text: str) -> List[str]:
@@ -560,8 +560,14 @@ def format_extra_resolver(spec: ResolverSpec) -> str:
         if spec.name_index is not None:
             parts.append(f"arg={number(spec.name_index)}")
         parts.append(f"module={number(spec.module_index)}")
+        if spec.module_encoding:
+            parts.append(f"module_enc={spec.module_encoding}")
+        if spec.ordinal_index is not None:
+            parts.append(f"ordinal={number(spec.ordinal_index)}")
     elif spec.role == ROLE_LOAD:
         parts += ["role=load", f"arg={number(spec.name_index)}"]
+        if spec.ordinal_index is not None:  # accepted by the grammar, so written back too
+            parts.append(f"ordinal={number(spec.ordinal_index)}")
     else:
         parts += [f"arg={number(spec.name_index)}", f"module={number(spec.module_index)}"]
         if spec.module_encoding:
@@ -598,5 +604,14 @@ def parse_extra_resolvers(lines: Iterable[str]) -> Tuple[Dict[str, ResolverSpec]
         except ParseError as exc:
             errors.append(str(exc))
             continue
-        specs[canonical_api_name(spec.name)] = spec
+        key = canonical_api_name(spec.name)
+        previous = specs.get(key)
+        if previous is not None and spec.address is not None and previous.address is not None and \
+                previous.address != spec.address:
+            # two functions with the same name, each bound by its address: keep both (name lookups still find
+            # the first under the plain key; the address-bound engine and resolver seeds use every value)
+            key = f"{key}@{spec.address:x}"
+        elif previous is not None and previous != spec:
+            errors.append(f"the later definition of {spec.name} replaces an earlier one")
+        specs[key] = spec
     return specs, errors

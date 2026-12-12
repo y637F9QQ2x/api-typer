@@ -235,6 +235,14 @@ def test_memory_image_reads_across_adjacent_regions_only():
     assert MemoryImage.from_bytes(b"abc", 0x10).read(0x10, 3) == b"abc"
 
 
+def test_memory_image_contains_answers_false_outside_the_address_space():
+    image = MemoryImage.from_bytes(b"x")
+    assert image.contains(0) and not image.contains(1 << 64) and not image.contains((1 << 64) + 5, 1)
+    assert not image.contains((1 << 64) - 1, 2)  # MAX_ADDRESS: nothing is mapped there
+    top = MemoryImage([((1 << 64) - 1, b"z")])
+    assert top.contains((1 << 64) - 1) and not top.contains((1 << 64) - 1, 2)
+
+
 def test_memory_image_validation():
     with pytest.raises(ParseError, match="overlap"):
         MemoryImage([(0x1000, b"abcd"), (0x1002, b"zz")])

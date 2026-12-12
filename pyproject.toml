@@ -1,3 +1,6 @@
+# API Typer is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
@@ -7,4 +10,6 @@ source = ["api_typer"]
 branch = true
 
 [tool.coverage.report]
+include = ["api_typer/core/*"]
+fail_under = 90
 show_missing = true

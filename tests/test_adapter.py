@@ -206,9 +206,11 @@ def test_ordinals_from_type_library_metadata():
     il.call(pe.at(0x1040), il.imp(gpa), [il.var("rax_3"), il.const(7)], output="rax_4")
     il.call(pe.at(0x1050), il.imp(gpa), [il.var("rax_3"), il.const(8)], output="rax_5")
     tables = adapter.ordinal_tables(pe.bv)
-    assert tables == {"ws2_32": {41: "WSAAccept", 115: "WSAStartup"}, "mylib": {7: "MyExport"}}
+    assert tables == {"ws2_32": {41: "DemoAccept", 115: "DemoStartup"}, "mylib": {7: "MyExport"}}
     names = {item.call_site - pe.base: item.name for item in adapter.analyze(pe.bv).result.resolved}
-    assert names == {0x1010: "WSAAccept", 0x1020: "gethostbyname", 0x1040: "MyExport", 0x1050: "Ordinal_mylib_8"}
+    # ordinal 52 is in no table (nothing is built in): a placeholder
+    assert names == {0x1010: "DemoAccept", 0x1020: "Ordinal_ws2_32_52", 0x1040: "MyExport",
+                     0x1050: "Ordinal_mylib_8"}
 
 
 # --------------------------------------------------------------------------- MLIL -> core values
@@ -384,9 +386,23 @@ def test_seeds_and_references_tolerate_api_errors(monkeypatch):
     assert adapter.functions_referencing(pe.bv, seeds) == {main.start: main}
     monkeypatch.setattr(pe.bv, "get_symbols", lambda: (_ for _ in ()).throw(RuntimeError("x")))
     assert adapter.resolver_seeds(pe.bv) == {}
-    monkeypatch.setattr(pe.bv, "get_code_refs", lambda address: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr(pe.bv, "get_code_refs", lambda address, **kwargs: (_ for _ in ()).throw(RuntimeError("x")))
     assert adapter.functions_referencing(pe.bv, [1, 2]) == {}
     pe.bv.add_code_ref(main, pe.at(0x1000), pe.at(0x9999))
+
+
+def test_code_references_are_capped_by_the_core(monkeypatch):
+    pe, main = basic_pe()
+    real = pe.bv.get_code_refs
+    requested = []
+
+    def recording(addr, length=None, max_items=None):
+        requested.append(max_items)
+        return real(addr, length, max_items)
+
+    monkeypatch.setattr(pe.bv, "get_code_refs", recording)
+    assert adapter.functions_referencing(pe.bv, [pe.at(0x3000)]) == {main.start: main}
+    assert requested == [adapter.MAX_REFS_PER_ADDRESS]  # Binary Ninja builds no more references than are used
 
 
 def test_analysis_limits_and_cancellation():
@@ -403,6 +419,46 @@ def test_analysis_limits_and_cancellation():
                         "looking for hand-written resolvers"]
     empty = adapter.analyze(bn.BinaryView(b"\0" * 16))
     assert empty.result == ResolutionResult() and empty.tables == [] and empty.rounds == 0
+
+
+def test_cancel_after_the_scan_loop_marks_the_analysis_cancelled():
+    pe, main = basic_pe()
+
+    def after_first_check():  # false while the one function is scanned, true once the scan loop has ended
+        checks = []
+
+        def cancelled():
+            checks.append(1)
+            return len(checks) > 1
+        return cancelled
+
+    analysis = adapter.analyze(pe.bv, cancelled=after_first_check())
+    assert analysis.cancelled and analysis.functions == 1 and analysis.candidates == []
+    scope = adapter.analyze(pe.bv, functions=[main], cancelled=after_first_check())
+    assert scope.cancelled and scope.functions == 1
+    progress = []
+    flag = {"on": False}
+
+    def report(text):
+        progress.append(text)
+        flag["on"] = flag["on"] or text == "looking for hand-written resolvers"
+
+    late = adapter.analyze(pe.bv, progress=report, cancelled=lambda: flag["on"])
+    assert late.cancelled and progress[-1] == "looking for hand-written resolvers"
+
+
+def test_call_site_limit_truncates_the_scan(monkeypatch):
+    pe, main = basic_pe()  # five calls in main
+    other = pe.function(0x2000)
+    other.il.call(pe.at(0x2004), other.il.imp(pe.at(0x3008)), [other.il.const(0), other.il.const_ptr(
+        pe.string("Beep"))])
+    real = adapter.EngineLimits
+    monkeypatch.setattr(adapter, "EngineLimits", lambda **kwargs: real(max_calls=5, **kwargs))
+    analysis = adapter.analyze(pe.bv)  # main fits; the next function would exceed the limit
+    assert analysis.truncated and analysis.call_limit_hit and (analysis.functions, analysis.calls) == (1, 5)
+    assert [item.name for item in analysis.result.resolved] == ["VirtualAlloc", "VirtualProtect", "Sleep"]
+    assert analysis.notices == ["the scan stopped at 5 call sites (limit reached: 5); the results are incomplete"]
+    assert not any("functions (limit reached" in notice for notice in analysis.notices)
 
 
 # --------------------------------------------------------------------------- applying
