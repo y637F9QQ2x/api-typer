@@ -193,10 +193,12 @@ class EngineLimits:
     max_iterations: int = 6
     max_name_bytes: int = 1024
     max_module_chars: int = 520
+    #: Most resolutions of one pass (table loops included); the default equals the largest results document.
+    max_resolved: int = 200_000
 
     def __post_init__(self) -> None:
         bounds = (("max_calls", 1, 10_000_000), ("max_wrapper_depth", 0, 16), ("max_iterations", 1, 32),
-                  ("max_name_bytes", 1, 4095), ("max_module_chars", 1, 2047))
+                  ("max_name_bytes", 1, 4095), ("max_module_chars", 1, 2047), ("max_resolved", 1, 10_000_000))
         for name, low, high in bounds:
             value = getattr(self, name)
             if not _is_int(value) or not low <= value <= high:
@@ -402,6 +404,8 @@ class _Context:
         self.slot_modules: Dict[_SlotKey, Set[_Module]] = {}
         self.local_modules: Dict[_LocalKey, List[_Write]] = {}
         self.module_loads: Dict[int, Optional[str]] = {}
+        # this pass stopped at EngineLimits.max_resolved with resolver calls or table names left
+        self.resolution_limit_hit = False
 
     def remember_reaching(self, key: tuple, out: Optional[Dict[int, FrozenSet[int]]], blocks: int) -> None:
         """Cache a reaching-definitions answer (bounded by :data:`MAX_REACHING_CACHE_BLOCKS`)."""
@@ -564,6 +568,9 @@ class ResolutionEngine:
             previous = signature
         if not converged:
             warnings.append(f"analysis did not settle after {iterations} passes; results of the last pass are used")
+        if ctx.resolution_limit_hit:
+            warnings.append(f"more than {self._limits.max_resolved} resolutions; the remaining resolver calls and "
+                            f"table elements were not resolved")
         return ResolutionResult(
             resolved=tuple(resolved),
             wrappers=tuple(wrapper for _addr, wrapper in sorted(ctx.wrappers.items())),
@@ -1529,40 +1536,51 @@ class ResolutionEngine:
         outcomes = self._resolve_outcomes(call, role, ctx)
         return outcomes[0]
 
-    def _resolve_outcomes(self, call: ResolutionCall, role: _Role,
-                          ctx: _Context) -> List[Union[ResolvedAPI, Unresolved]]:
+    def _resolve_outcomes(self, call: ResolutionCall, role: _Role, ctx: _Context,
+                          budget: Optional[int] = None) -> List[Union[ResolvedAPI, Unresolved]]:
+        """The resolutions of one call: one, or one per element for a table loop (at most ``budget`` of them)."""
         inputs = self._inputs(call, role, ctx)
         _via, label = self._chain(role, ctx)
         module, module_notes = self._evaluate_module(call, inputs, ctx)
         if inputs.hashing is not None and not inputs.fixed_api and inputs.hash is not None:
             text = self._hash_text(inputs, module, ctx)
         elif inputs.name is not None and inputs.name.kind == TABLE and not inputs.fixed_api:
-            return self._resolve_table(call, role, inputs, module, module_notes, ctx)
+            return self._resolve_table(call, role, inputs, module, module_notes, ctx, budget)
         else:
             text = self._name_text(call, role, inputs, ctx)
         if text.text is None and text.ordinal is None:
             return [Unresolved(call.addr, label, text.reason or "the name is unknown", call.function)]
         return [self._finish(call, role, inputs, ctx, text, module, module_notes, inputs.dest)]
 
+    def _table_name(self, base: int, stride: int, index: int, inputs: _Inputs, ctx: _Context) -> Optional[_Text]:
+        """The name of element ``index`` of a name table, or ``None`` where the table ends."""
+        try:
+            pointer = read_pointer(self._memory, (base + index * stride) & self._mask, self._psize,
+                                   big_endian=self._big)
+        except ParseError:
+            return None
+        if pointer == 0:
+            return None
+        text = self._read_text(pointer, inputs.encoding, ctx)
+        if text.text is None or not is_plausible_api_name(text.text):
+            return None
+        return text
+
     def _resolve_table(self, call: ResolutionCall, role: _Role, inputs: _Inputs, module: _Module,
-                       module_notes: Sequence[str], ctx: _Context) -> List[Union[ResolvedAPI, Unresolved]]:
-        """Every name of a ``for (i = 0; names[i]; i++) slots[i] = GetProcAddress(h, names[i]);`` loop."""
+                       module_notes: Sequence[str], ctx: _Context,
+                       budget: Optional[int] = None) -> List[Union[ResolvedAPI, Unresolved]]:
+        """Every name of a ``for (i = 0; names[i]; i++) slots[i] = GetProcAddress(h, names[i]);`` loop (at most
+        ``budget`` of them; stopping on it with names left marks the pass in ``ctx``)."""
         _via, label = self._chain(role, ctx)
         table = inputs.name
         assert table is not None and table.kind == TABLE
         base, stride = table.data, table.offset
         dest = self._normalize_dest(inputs.dest)
         outcomes: List[Union[ResolvedAPI, Unresolved]] = []
-        for index in range(MAX_TABLE_ELEMENTS):
-            try:
-                pointer = read_pointer(self._memory, (base + index * stride) & self._mask, self._psize,  # type: ignore
-                                       big_endian=self._big)
-            except ParseError:
-                break
-            if pointer == 0:
-                break
-            text = self._read_text(pointer, inputs.encoding, ctx)
-            if text.text is None or not is_plausible_api_name(text.text):
+        limit = MAX_TABLE_ELEMENTS if budget is None else min(MAX_TABLE_ELEMENTS, budget)
+        for index in range(limit):
+            text = self._table_name(base, stride, index, inputs, ctx)  # type: ignore[arg-type]
+            if text is None:
                 break
             element_dest = dest
             if dest.kind == DEST_TABLE:
@@ -1577,6 +1595,10 @@ class ResolutionEngine:
             outcome = self._finish(call, role, inputs, ctx, text, module, module_notes, element_dest,
                                    extra_factor=TABLE_FACTOR, extra_notes=(note,), index=index)
             outcomes.append(outcome)
+        else:
+            if limit < MAX_TABLE_ELEMENTS and \
+                    self._table_name(base, stride, limit, inputs, ctx) is not None:  # type: ignore[arg-type]
+                ctx.resolution_limit_hit = True  # stopped by the budget with names left
         resolved = [item for item in outcomes if isinstance(item, ResolvedAPI)]
         if not resolved:
             return [Unresolved(call.addr, label, f"the name table at {base:#x} read in a loop holds no plausible "
@@ -1607,6 +1629,14 @@ class ResolutionEngine:
             role = roles.get(call.addr)
             if role is None:
                 continue
+            if role.kind != ROLE_FORWARD and role.kind != ROLE_RESOLVE:
+                continue
+            if role.kind == ROLE_RESOLVE and call.addr in inner_sites:
+                continue  # the forwarding call inside a wrapper: resolved at each call of the wrapper
+            budget = self._limits.max_resolved - len(resolved)
+            if budget <= 0:  # the calls are in address order: the same ones are left out every time
+                ctx.resolution_limit_hit = True
+                break
             if role.kind == ROLE_FORWARD:
                 outcome = self._resolve_forward(call, role, ctx)
                 if isinstance(outcome, ResolvedAPI):
@@ -1615,12 +1645,8 @@ class ResolutionEngine:
                 else:
                     unresolved.append(outcome)
                 continue
-            if role.kind != ROLE_RESOLVE:
-                continue
-            if call.addr in inner_sites:
-                continue  # the forwarding call inside a wrapper: resolved at each call of the wrapper
             inputs = self._inputs(call, role, ctx)
-            for outcome in self._resolve_outcomes(call, role, ctx):
+            for outcome in self._resolve_outcomes(call, role, ctx, budget):
                 if isinstance(outcome, ResolvedAPI):
                     resolved.append(outcome)
                     if inputs.returns and outcome.index is None:

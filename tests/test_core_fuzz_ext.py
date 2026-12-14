@@ -2,6 +2,7 @@
 
 import random
 
+from api_typer.core.errors import ParseError
 from api_typer.core.hashes import HashSpec, compute_hash
 from api_typer.core.models import (
     Dest,
@@ -141,3 +142,39 @@ def test_fuzz_engine_with_new_facts_never_crashes():
         assert loads(dump_document(document)) == document
         total += len(result.resolved)
     assert total > 20  # the random programs do resolve APIs (the engine is exercised, not only rejected)
+
+
+LIMITED_ITERATIONS = 2000
+NAME_TABLE = 0x400
+
+
+def test_fuzz_engine_never_exceeds_the_resolution_limit():
+    rng = random.Random(SEED + 1)
+    blob = bytearray(0x600)
+    names = []
+    for offset, text in ((0x40, "VirtualAlloc"), (0x60, "Sleep"), (0x80, "NtClose"), (0xA0, "kernel32.dll")):
+        blob[offset:offset + len(text) + 1] = text.encode() + b"\0"
+        names.append(offset)
+    for slot in range(16):  # a name table read in loops: 16 plausible names, then the end
+        blob[NAME_TABLE + 8 * slot:NAME_TABLE + 8 * slot + 8] = names[slot % 3].to_bytes(8, "little")
+    image = MemoryImage([(0, bytes(blob))])
+    limited = rejected = 0
+    for _ in range(LIMITED_ITERATIONS):
+        limits = EngineLimits(max_wrapper_depth=rng.randrange(0, 3), max_iterations=2,
+                              max_resolved=rng.randint(1, 8))
+        engine = ResolutionEngine(image, pointer_size=rng.choice((4, 8)), extra_specs=SPECS, export_names=EXPORTS,
+                                  platform=rng.choice((None, "linux", "darwin", "windows")), limits=limits)
+        calls = random_calls(rng)
+        for _loop in range(rng.randrange(0, 3)):  # table loops that hit the limit
+            calls.append(ResolutionCall(rng.randrange(0x1000, 0x1040), "GetProcAddress",
+                                        args=[Value.string("kernel32.dll"), Value.table(NAME_TABLE, 8)],
+                                        dest_var=random_dest(rng), function=rng.choice(FUNCTIONS)))
+        try:
+            result = engine.resolve(calls, random_facts(rng))
+        except ParseError:  # LimitError included: the only exceptions allowed out
+            rejected += 1
+            continue
+        assert len(result.resolved) <= limits.max_resolved
+        assert all(isinstance(item, ResolvedAPI) and is_plausible_api_name(item.name) for item in result.resolved)
+        limited += any(text.startswith(f"more than {limits.max_resolved} resolutions") for text in result.warnings)
+    assert limited > 200 and rejected < LIMITED_ITERATIONS  # the limit is reached often, runs are not rejected

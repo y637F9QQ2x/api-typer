@@ -3,10 +3,13 @@
 import random
 import struct
 import time
+import tracemalloc
+import types
 
 import binaryninja as bn
 
 from api_typer import bn_adapter as adapter
+from api_typer.core import struct_builder
 from api_typer.core.models import Dest, FunctionFacts, PointerCopy, Value
 from views import FakePE
 
@@ -570,3 +573,431 @@ def test_prototypes_of_the_binarys_own_functions():
     assert cache.lookup("NotHere") is None
     pe.bv.get_functions_by_name = lambda name: (_ for _ in ()).throw(RuntimeError("x"))
     assert adapter.PrototypeCache(pe.bv).lookup("MyExport") is None
+
+
+# --------------------------------------------------------------------------- dominators and reachability: bounds
+
+
+def old_dominator_chains(flow):
+    """Block -> its dominator chain, entry first, as earlier builds materialised it for every block: the oracle."""
+    order = flow._post_order(0, set())
+    order.reverse()
+    rank = {node: number for number, node in enumerate(order)}
+    idom = {0: 0}
+    changed = True
+    while changed:
+        changed = False
+        for node in order[1:]:
+            candidates = [pred for pred in flow.preds.get(node, []) if pred in idom]
+            if not candidates:
+                continue
+            new = candidates[0]
+            for pred in candidates[1:]:
+                left, right = new, pred
+                while left != right:
+                    while rank[left] > rank[right]:
+                        left = idom[left]
+                    while rank[right] > rank[left]:
+                        right = idom[right]
+                new = left
+            if idom.get(node) != new:
+                idom[node] = new
+                changed = True
+    chains = {}
+    for node in order:
+        chain = [node]
+        while chain[-1] != 0 and len(chain) <= len(order):
+            chain.append(idom[chain[-1]])
+        chains[node] = list(reversed(chain))
+    return chains
+
+
+def old_ancestors(flow, block):
+    """The blocks that reach ``block``, by the search of earlier builds: the oracle."""
+    found = set()
+    work = list(flow.preds.get(block, []))
+    while work:
+        node = work.pop()
+        if node in found:
+            continue
+        found.add(node)
+        work.extend(flow.preds.get(node, []))
+    return found
+
+
+def old_stack_contents(flow, stack_writes, call_index, start):
+    """``_FunctionScanner._stack_contents`` of earlier builds: the oracle."""
+    limit = adapter.MAX_STACK_OBJECT
+    writes = [item for item in stack_writes if item[2] < start + limit and item[2] + len(item[3]) > start]
+    if not writes or call_index is None:
+        return ()
+    block = flow.block_of(call_index)
+    known, uncertain = {}, set()
+    if block is None or any(item[1] is None for item in writes):
+        ordered = sorted((item for item in writes if item[0] < call_index), key=lambda item: item[0])
+    else:
+        chain = old_dominator_chains(flow).get(block, [block])
+        depth = {number: position for position, number in enumerate(chain)}
+        ancestors = old_ancestors(flow, block)
+        ordered = []
+        for item in writes:
+            index, owner = item[0], item[1]
+            if owner == block and index < call_index:
+                ordered.append(item)
+            elif owner in depth and owner != block:
+                ordered.append(item)
+            elif owner in ancestors:
+                uncertain.update(range(item[2], item[2] + len(item[3])))
+        ordered.sort(key=lambda item: (depth.get(item[1], len(chain)), item[0]))
+    for _index, _owner, offset, data in ordered:
+        for position, byte in enumerate(data):
+            known[offset + position] = byte
+    segments = []
+    for position in sorted(known):
+        relative = position - start
+        if position in uncertain or not 0 <= relative < limit:
+            continue
+        if segments and segments[-1][0] + len(segments[-1][1]) == relative:
+            segments[-1][1].append(known[position])
+        else:
+            segments.append((relative, bytearray([known[position]])))
+    return tuple((relative, bytes(data)) for relative, data in segments)
+
+
+def random_flow_function(pe, rng, case, gap=0):
+    """1-8 blocks of 1-3 nops with random successors (loops, dead blocks) and ``gap`` nops in no block."""
+    count = rng.randint(1, 8)
+    sizes = [rng.randint(1, 3) for _ in range(count)]
+    func = pe.function(0x10000 + 0x40 * case)
+    for index in range(sum(sizes) + gap):
+        func.il.nop(pe.at(0x10000 + 0x40 * case + index))
+    successors = [tuple(sorted(rng.sample(range(count), rng.randint(0, min(3, count))))) for _ in range(count)]
+    layout, start = [], 0
+    for number, size in enumerate(sizes):
+        layout.append((start, start + size, successors[number]))
+        start += size
+    func.il.blocks(layout)
+    return func, count, sum(sizes) + gap
+
+
+def test_flow_dominance_and_reachability_match_the_chains_of_earlier_builds(monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_STACK_OBJECT", 16)  # the stack window: only the ordering is under test
+    rng = random.Random(20261213)
+    pe = FakePE()
+    checked = 0
+    for case in range(2000):
+        func, count, total = random_flow_function(pe, rng, case, gap=rng.choice((0, 0, 0, 1)))
+        flow = adapter._Flow(func.mlil)
+        chains = old_dominator_chains(flow)
+        assert flow.ok and flow.has_dominators()
+        for second in range(count):
+            chain = chains.get(second, [second])
+            ancestors = old_ancestors(flow, second)
+            assert flow.dominators(second) == chain and flow.ancestors(second) == ancestors
+            assert flow.dom_depth(second) == len(chain) - 1
+            for first in range(count):
+                assert flow.dominates(first, second) == (first in chain), (case, first, second)
+                assert flow.reaches(first, second) == (first in ancestors), (case, first, second)
+        # constant stack writes: the bytes in place at a call are those of earlier builds
+        scanner = adapter._FunctionScanner(pe.bv, func, adapter.VariableRegistry(), 8)
+        writes = []
+        for _ in range(rng.randint(0, 5)):
+            index = rng.randrange(total + 1) if rng.random() < 0.9 else total + 3  # past the end: in no block
+            data = bytes(rng.randrange(256) for _ in range(rng.randint(1, 4)))
+            writes.append((index, scanner.flow.block_of(index), rng.randrange(-4, 14), data))
+        scanner._stack_writes = writes
+        for call_index in (rng.randrange(total + 1), rng.choice((None, rng.randrange(total)))):
+            expected = old_stack_contents(scanner.flow, writes, call_index, 0)
+            assert scanner._stack_contents(call_index, 0) == expected, (case, writes, call_index)
+            checked += bool(expected)
+    assert checked > 500  # the writes do reach the calls (the comparison is not only between empty answers)
+    assert adapter._Flow(object()).dominators(3) == [3] and adapter._Flow(object()).reaches(0, 0) is False
+
+
+def triangle_chain_function(pe, triangles, special):
+    """``triangles`` x ``if (c) x++;`` with one instruction per block: condition block 2k leads to its increment
+    block 2k+1 and to the next condition block 2k+2, the increment block to the next condition block.
+    ``special`` maps a block to the builder of its instruction (the others are nops)."""
+    func = pe.function(0x1000)
+    func.stack_var("buf", -0x20)
+    il = func.il
+    blocks = 2 * triangles
+    for block in range(blocks):
+        builder = special.get(block)
+        address = pe.at(0x1000 + 4 * block)
+        if builder is None:
+            il.nop(address)
+        else:
+            builder(il, address)
+    layout = []
+    for k in range(triangles):
+        cond, inc, following = 2 * k, 2 * k + 1, 2 * k + 2
+        layout.append((cond, cond + 1, (inc, following) if following < blocks else (inc,)))
+        layout.append((inc, inc + 1, (following,) if following < blocks else ()))
+    il.blocks(layout)
+    return func
+
+
+def test_stack_bytes_in_a_function_of_the_largest_size_stay_bounded(monkeypatch):
+    """20,000 blocks (the most that are used), 2,500 calls that take a stack buffer: earlier builds stored the
+    dominator chain of every block and the ancestors of every call's block (about 2.3 GiB and 30 s)."""
+    # a 16-byte window: the per-byte loop of every call would otherwise dominate the time under tracemalloc
+    monkeypatch.setattr(adapter, "MAX_STACK_OBJECT", 16)
+    pe = FakePE()
+    target = pe.at(0x5000)
+    blocks = adapter.MAX_BLOCKS
+    special = {
+        0: lambda il, at: il.set_var(at, "buf", il.const_data(b"Sleep\0\0\0"), size=8),  # dominates every call
+        1: lambda il, at: il.set_var_field(at, "buf", 8, il.const(pack("Beep"), size=4), size=4),  # one branch only
+    }
+    calls = range(blocks - 2 * 2500, blocks, 2)  # the condition blocks of the deepest 2,500 triangles
+    for block in calls:
+        special[block] = lambda il, at: il.call(at, il.const_ptr(target), [il.addr_of_field("buf", 0)])
+    func = triangle_chain_function(pe, blocks // 2, special)
+    tracemalloc.start()
+    try:
+        started = time.perf_counter()
+        found, _registry = records(pe, func)
+        elapsed = time.perf_counter() - started
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert elapsed < 30  # a regression guard for the algorithm, not a benchmark
+    assert peak < 128 << 20
+    assert len(found) == 2500
+    # bytes 0-7 are written in the entry block; bytes 8-11 only on the first branch: unknown at every call
+    assert all(found[0x1000 + 4 * block].stack_arg(0).segments == ((0, b"Sleep\0\0\0"),) for block in calls)
+
+
+def ladder_function(pe, rungs, special):
+    """The entry leads to two chains a_0..a_n and b_0..b_n, and a_i and b_i both lead to a block m_i (block
+    numbers: entry 0, a_i 3i+1, b_i 3i+2, m_i 3i+3).  Every m_i merges two chains of depth i: a quadratic number
+    of dominator-tree steps."""
+    func = pe.function(0x1000)
+    func.stack_var("buf", -0x20)
+    il = func.il
+    blocks = 3 * rungs + 1
+    for block in range(blocks):
+        builder = special.get(block)
+        address = pe.at(0x1000 + 4 * block)
+        if builder is None:
+            il.nop(address)
+        else:
+            builder(il, address)
+    layout = [(0, 1, (1, 2))]
+    for rung in range(rungs):
+        a, b, merge = 3 * rung + 1, 3 * rung + 2, 3 * rung + 3
+        layout.append((a, a + 1, ((a + 3,) if rung + 1 < rungs else ()) + (merge,)))
+        layout.append((b, b + 1, ((b + 3,) if rung + 1 < rungs else ()) + (merge,)))
+        layout.append((merge, merge + 1, ()))
+    il.blocks(layout)
+    return func
+
+
+def ladder_with_a_stack_string(pe, rungs):
+    """``buf`` written in b_0 (it reaches the call in the last merge block m_n but does not dominate it)."""
+    target = pe.at(0x5000)
+    blocks = 3 * rungs + 1
+    special = {
+        2: lambda il, at: il.set_var(at, "buf", il.const_data(b"Sleep\0\0\0"), size=8),
+        blocks - 1: lambda il, at: il.call(at, il.const_ptr(target), [il.addr_of_field("buf", 0)]),
+    }
+    return ladder_function(pe, rungs, special), 0x1000 + 4 * (blocks - 1)
+
+
+def test_dominators_beyond_their_budget_fall_back_to_address_order():
+    small = FakePE()
+    func, site = ladder_with_a_stack_string(small, 4)
+    found, _registry = records(small, func)
+    assert found[site].stack_arg(0) is None  # within the budget: only one path writes buf, the bytes are unknown
+    pe = FakePE()
+    rungs = (adapter.MAX_BLOCKS - 1) // 3  # 19,999 blocks
+    func, site = ladder_with_a_stack_string(pe, rungs)
+    started = time.perf_counter()
+    found, _registry = records(pe, func)
+    assert time.perf_counter() - started < 30  # earlier builds took 12 s for the chains and their intersections
+    assert found[site].stack_arg(0).segments == ((0, b"Sleep\0\0\0"),)  # address order, as without blocks
+    assert adapter._Flow(func.mlil).has_dominators() is False
+
+
+def test_many_checks_that_share_one_failure_block_stay_within_the_dominator_budget():
+    """``p = GetProcAddress(...); if (!p) goto fail;`` 1,000 times: taken in predecessor order, the failure block's
+    predecessors would cost 1,000 dominator-tree steps per block; deepest first they cost a few."""
+    pe = FakePE()
+    checks = 1000
+    func = pe.function(0x1000)
+    for index in range(checks + 3):
+        func.il.nop(pe.at(0x1000 + index))
+    fail, done = checks + 1, checks + 2  # block 0: the prologue; blocks 1 to 1,000: the checks
+    layout = [(0, 1, (1,))]
+    layout += [(index, index + 1, (index + 1 if index < checks else done, fail)) for index in range(1, checks + 1)]
+    layout += [(fail, fail + 1, (done,)), (done, done + 1, ())]
+    func.il.blocks(layout)
+    flow = adapter._Flow(func.mlil)
+    assert flow.has_dominators()
+    chains = old_dominator_chains(flow)
+    assert all(flow.dominators(block) == chains[block] for block in range(checks + 3))
+    assert flow.dominators(fail) == [0, 1, fail] and flow.dom_depth(checks) == checks
+
+
+def test_stack_bytes_use_address_order_when_the_dominators_exceed_their_budget(monkeypatch):
+    monkeypatch.setattr(adapter, "FLOW_STEPS_PER_BLOCK", -1)
+    pe = FakePE()
+    func = pe.function(0x1000)
+    func.stack_var("buf", -0x20)
+    il = func.il
+    il.set_var(pe.at(0x1000), "buf", il.const(pack("Slee"), size=4), size=4)    # block 0
+    il.store(pe.at(0x1004), il.add(il.addr_of("buf"), il.const(4)), il.const(pack("p\0\0\0"), size=4), size=4)
+    il.set_var(pe.at(0x1008), "buf", il.const(pack("Beep"), size=4), size=4)    # block 1: one branch only
+    il.nop(pe.at(0x100C))                                                         # block 2
+    il.call(pe.at(0x1010), il.const_ptr(pe.at(0x5000)), [il.addr_of("buf")])    # block 3
+    il.blocks([(0, 2, (1, 2)), (2, 3, (3,)), (3, 4, (3,)), (4, 5, ())])
+    found, _registry = records(pe, func)
+    assert found[0x1010].stack_arg(0).segments == ((0, b"Beepp\0\0\0"),)  # the last write before it wins
+    flow = adapter._Flow(func.mlil)
+    assert flow.has_dominators() is False and flow.dominators(3) == [3] and flow.dom_depth(3) == 0
+    assert flow.dominates(0, 3) is False and flow.dominates(3, 3) is True
+    assert flow.reaches(1, 3) and flow.ancestors(3) == {0, 1, 2}  # reachability needs no dominators
+
+
+# --------------------------------------------------------------------------- reaching definitions: bounds
+
+
+def index_variables(mlil):
+    """Answer ``get_var_definitions``/``get_var_uses`` from an index built in one pass (the fake scans every
+    instruction per question; Binary Ninja keeps such an index), so that only the scanner's work is timed."""
+    definitions, uses = {}, {}
+    reads = ("MLIL_VAR", "MLIL_ADDRESS_OF", "MLIL_ADDRESS_OF_FIELD", "MLIL_VAR_FIELD")
+    for instr in mlil.instructions:
+        name = instr.operation.name
+        if name in ("MLIL_SET_VAR", "MLIL_SET_VAR_FIELD"):
+            definitions.setdefault(instr.dest, []).append(instr)
+        elif name in ("MLIL_CALL", "MLIL_CALL_UNTYPED"):
+            for var in instr.output:
+                definitions.setdefault(var, []).append(instr)
+        seen = []
+        for node in instr.walk():
+            if node.operation.name in reads and node.src not in seen:
+                seen.append(node.src)
+        for var in seen:
+            uses.setdefault(var, []).append(instr)
+    mlil.get_var_definitions = lambda var: list(definitions.get(var, []))
+    mlil.get_var_uses = lambda var: list(uses.get(var, []))
+
+
+def many_definitions_function(pe, count):
+    """``rax_k = GetProcAddress(0, "Sleep"); var_8 = rax_k; rcx_k = var_8; rcx_k();`` ``count`` times in one
+    block: ``var_8`` has ``count`` definitions and ``count`` uses, each use reached by one definition."""
+    gpa = pe.iat("GetProcAddress")
+    sleep = pe.string("Sleep")
+    func = pe.function(0x1000)
+    il = func.il
+    for k in range(count):
+        at = pe.at(0x1000 + 0x10 * k)
+        il.call(at, il.imp(gpa), [il.const(0), il.const_ptr(sleep)], output=f"rax_{k}")
+        il.set_var(at + 4, "var_8", il.var(f"rax_{k}"))
+        il.set_var(at + 8, f"rcx_{k}", il.var("var_8"))
+        il.call(at + 12, il.var(f"rcx_{k}"), [])
+    il.blocks([(0, 4 * count, ())])
+    index_variables(func.mlil)
+    return func
+
+
+def test_reused_variable_with_many_definitions_is_scanned_quickly():
+    pe = FakePE()
+    count = 600
+    func = many_definitions_function(pe, count)
+    started = time.perf_counter()
+    found, _registry = records(pe, func)
+    assert time.perf_counter() - started < 30  # a regression guard: every use re-sorted every definition (~100 s)
+    for k in range(count):  # every definition of var_8 reaches only its own use
+        assert found[0x1000 + 0x10 * k].dest_var.var == f"rcx_{k}"
+
+
+def old_reaching_defs(flow, defs, use_index):
+    """``_FunctionScanner._reaching_defs`` of earlier builds (without its cache): the oracle."""
+    indexes = sorted(index for index in (adapter._index(item) for item in defs) if index is not None)
+    if use_index is None or not indexes:
+        return set(indexes)
+    block = flow.block_of(use_index)
+    if block is None or any(flow.block_of(index) is None for index in indexes):
+        before = [index for index in indexes if index < use_index]
+        return {before[-1]} if before else set(indexes)
+    same = [index for index in indexes if flow.block_of(index) == block and index < use_index]
+    if same:
+        return {same[-1]}
+    incoming = adapter._FunctionScanner._reaching_fixpoint(flow, indexes)
+    if incoming is None:
+        before = [index for index in indexes if index < use_index]
+        return {before[-1]} if before else set(indexes)
+    return set(incoming.get(block, set()))
+
+
+def test_reaching_definitions_match_the_algorithm_of_earlier_builds(monkeypatch):
+    rng = random.Random(20261214)
+    pe = FakePE()
+    answers = set()
+    for case in range(2000):
+        monkeypatch.setattr(adapter, "REACHING_VISITS_PER_BLOCK", 0 if case % 5 == 0 else 64)  # also over budget
+        func, _count, total = random_flow_function(pe, rng, case, gap=rng.choice((0, 0, 2)))
+        scanner = adapter._FunctionScanner(pe.bv, func, adapter.VariableRegistry(), 8)
+        var = types.SimpleNamespace(identifier=case if rng.random() < 0.8 else None)
+        defs = [types.SimpleNamespace(instr_index=index)
+                for index in rng.sample(range(total), rng.randint(0, min(4, total)))]
+        if rng.random() < 0.1:
+            defs.append(types.SimpleNamespace(instr_index=None))
+        for use_index in [None] + list(range(total + 1)):  # before, between and after the definitions
+            expected = old_reaching_defs(scanner.flow, defs, use_index)
+            assert scanner._reaching_defs(var, defs, use_index) == expected, (case, defs, use_index)
+            answers.add(len(expected))
+    assert answers >= {0, 1, 2}
+
+
+def test_cancel_stops_inside_the_scan_of_one_function():
+    pe = FakePE()
+    count = 600
+    func = many_definitions_function(pe, count)
+    polls = []
+
+    def cancelled():  # Cancel pressed while the tenth call of the function is scanned
+        polls.append(1)
+        return len(polls) > 10
+
+    started = time.perf_counter()
+    analysis = adapter.analyze(pe.bv, functions=[func], cancelled=cancelled)
+    assert time.perf_counter() - started < 30
+    assert analysis.cancelled and analysis.functions == 1
+    assert 0 < analysis.calls < 2 * count  # the scan stopped part-way through the function
+
+
+def test_cancel_stops_a_long_walk_over_the_uses_of_one_variable():
+    pe = FakePE()
+    gpa = pe.iat("GetProcAddress")
+    func = pe.function(0x1000)
+    il = func.il
+    il.call(pe.at(0x1000), il.imp(gpa), [il.const(0), il.const_ptr(pe.string("Sleep"))], output="p")
+    for index in range(1100):  # 1,100 uses of p: the cancel request is polled after 1,024 of them
+        il.call(pe.at(0x1004 + 4 * index), il.const_ptr(pe.at(0x5000)), [il.var("p")])
+    polls = []
+
+    def cancelled():  # false for the scan loop and the first call, true from the walk over p's uses on
+        polls.append(1)
+        return len(polls) >= 3
+
+    analysis = adapter.analyze(pe.bv, functions=[func], cancelled=cancelled)
+    assert analysis.cancelled and analysis.calls == 1
+    assert func.start not in analysis.registry.facts  # the facts of a cancelled scan are not collected
+
+
+def test_too_many_resolutions_for_pointer_tables_keep_the_results(monkeypatch):
+    pe = FakePE()
+    gpa = pe.iat("GetProcAddress")
+    func = pe.function(0x1000)
+    func.il.call(pe.at(0x1004), func.il.imp(gpa), [func.il.const(0), func.il.const_ptr(pe.string("Sleep"))],
+                 output="rax")
+    func.il.store(pe.at(0x1008), func.il.const_ptr(pe.at(0x6000)), func.il.var("rax"))
+    monkeypatch.setattr(struct_builder, "MAX_RESOLUTIONS", 0)
+    analysis = adapter.analyze(pe.bv)
+    assert [item.name for item in analysis.result.resolved] == ["Sleep"]
+    assert analysis.tables == []
+    assert "no pointer tables were detected: more than 0 resolutions" in analysis.notices

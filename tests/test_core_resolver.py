@@ -642,7 +642,7 @@ def test_duplicate_call_sites_and_input_validation(blob):
     with pytest.raises(TypeError):
         ResolutionEngine(None, limits={"max_calls": 1})  # type: ignore[arg-type]
     for bad in (dict(max_calls=0), dict(max_wrapper_depth=17), dict(max_iterations=0), dict(max_name_bytes=True),
-                dict(max_module_chars=5000)):
+                dict(max_module_chars=5000), dict(max_resolved=0), dict(max_resolved=True)):
         with pytest.raises(ValueError):
             EngineLimits(**bad)
     assert ResolutionEngine(None).limits == EngineLimits() and ResolutionEngine(None, pointer_size=4).pointer_size == 4

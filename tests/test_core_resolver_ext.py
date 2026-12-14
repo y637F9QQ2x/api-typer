@@ -24,6 +24,7 @@ from api_typer.core.resolver import (
     TABLE_FACTOR,
     UNKNOWN_MODULE_FACTOR,
     WRAPPER_FACTOR,
+    EngineLimits,
     ResolutionEngine,
     _Cfg,
     _Write,
@@ -437,6 +438,59 @@ def test_table_without_names_and_shared_destination(blob):
     shared = [item for item in result.resolved if item.call_site == 0x401030]
     assert len(shared) == 2 and all(NOTE_SHARED_DEST in item.notes for item in shared)
     assert dict(result.module_loads)[0x401040] is None
+
+
+LIMIT_WARNING = "more than {} resolutions; the remaining resolver calls and table elements were not resolved"
+
+
+def test_table_loops_stop_at_the_resolution_limit():
+    blob = Blob(0x10000000, size=0x4000)
+    table = put_pointers(blob, 0x1000, [blob.cstr("VirtualAlloc")] * 1024)  # 8 KiB of names, one string
+    sites = [0x401010 + 0x10 * number for number in range(5)]
+    calls = [call(site, "GetProcAddress", Value.string("kernel32"), Value.table(table, 8)) for site in sites]
+    calls.append(call(0x401100, "GetProcAddress", Value.string("kernel32"), Value.const(blob.cstr("Sleep"))))
+    limited = engine(blob, limits=EngineLimits(max_resolved=3000))
+    result = limited.resolve(calls)
+    assert len(result.resolved) == 3000
+    per_site = {site: [item.index for item in result.resolved if item.call_site == site] for site in sites}
+    assert per_site[sites[0]] == per_site[sites[1]] == list(range(1024))
+    assert per_site[sites[2]] == list(range(952))  # the third table is cut part-way through
+    assert per_site[sites[3]] == per_site[sites[4]] == []
+    # the calls after the cut (a table loop and a plain call) are neither resolved nor reported unresolved
+    assert result.unresolved == () and 0x401100 not in result.by_call_site()
+    assert result.warnings == (LIMIT_WARNING.format(3000),)
+    rng = random.Random(7)
+    for _ in range(3):
+        shuffled = calls[:]
+        rng.shuffle(shuffled)
+        assert limited.resolve(shuffled) == result  # the cut does not depend on the input order
+
+
+def test_resolution_limit_on_a_table_that_fits_exactly(blob):
+    names = [blob.cstr(text) for text in ("VirtualAlloc", "VirtualFree", "Sleep")]
+    table = put_pointers(blob, 0x1000, names + [0])
+    calls = [call(0x401010, "GetProcAddress", Value.string("kernel32"), Value.table(table, 8))]
+    default = engine(blob).resolve(calls)
+    assert len(default.resolved) == 3 and default.warnings == ()
+    exact = engine(blob, limits=EngineLimits(max_resolved=3)).resolve(calls)
+    assert exact == default  # the budget ends where the table ends: nothing was left out
+    cut = engine(blob, limits=EngineLimits(max_resolved=2)).resolve(calls)
+    assert [item.name for item in cut.resolved] == ["VirtualAlloc", "VirtualFree"]
+    assert cut.warnings == (LIMIT_WARNING.format(2),)
+
+
+def test_resolution_limit_counts_forwarded_symbol_addresses(blob):
+    calls = [
+        call(0x401010, "NSLookupSymbolInImage", Value.load(0x409000), Value.const(blob.cstr("_malloc")),
+             Value.const(0), dest=Dest.local("sym")),
+        call(0x401020, "NSAddressOfSymbol", Value.call(0x401010), dest=Dest.global_(0x409100)),
+    ]
+    full = engine(blob).resolve(calls)
+    assert [item.resolver for item in full.resolved] == ["NSLookupSymbolInImage", "NSAddressOfSymbol"]
+    assert full.warnings == ()
+    limited = engine(blob, limits=EngineLimits(max_resolved=1)).resolve(calls)
+    assert [item.resolver for item in limited.resolved] == ["NSLookupSymbolInImage"]
+    assert limited.unresolved == () and limited.warnings == (LIMIT_WARNING.format(1),)
 
 
 def test_name_reasons_for_fields_and_tables(blob):

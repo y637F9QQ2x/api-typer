@@ -37,11 +37,25 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePath
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import binaryninja as bn
 
-from .core.errors import ParseError
+from .core.errors import LimitError, ParseError
 from .core.models import (
     ADDR_OF,
     CALL,
@@ -149,6 +163,9 @@ MAX_APPLIED_BYTES = 128 << 20
 MAX_BLOCKS = 20_000
 #: Block visits allowed per block in one reaching-definitions fixpoint (beyond: address order is used).
 REACHING_VISITS_PER_BLOCK = 64
+#: Block visits and dominator-tree steps allowed per block while the dominators of a function are computed
+#: (beyond: the stack bytes in place at a call are taken in address order).
+FLOW_STEPS_PER_BLOCK = 64
 #: Calls of :meth:`_FunctionScanner.result_dest` per function after which copies are no longer followed.
 MAX_COPY_VISITS = 4096
 MAX_COPIES_PER_FUNCTION = 2_000
@@ -509,7 +526,7 @@ def _constant_data_text(expr: Any) -> Optional[str]:
 
 
 class _Flow:
-    """The basic blocks of one MLIL function: block of an instruction, predecessors, dominators."""
+    """The basic blocks of one MLIL function: block of an instruction, predecessors, dominators, reachability."""
 
     def __init__(self, mlil: Any) -> None:
         self.ok = False
@@ -517,9 +534,17 @@ class _Flow:
         self.ends: List[int] = []
         self.succ: Dict[int, List[int]] = {}
         self.preds: Dict[int, List[int]] = {}
-        self._doms: Optional[Dict[int, List[int]]] = None
         self._rpo: Optional[List[int]] = None
-        self._ancestors: Dict[int, Set[int]] = {}
+        # dominator tree (computed on first use; None: not yet): immediate dominators, depth, pre/post numbers
+        self._dom_ok: Optional[bool] = None
+        self._idom: Dict[int, int] = {}
+        self._dom_depth: Dict[int, int] = {}
+        self._dom_in: Dict[int, int] = {}
+        self._dom_out: Dict[int, int] = {}
+        # reachability (computed on first use): strongly connected component of every block, and per component
+        # the set of blocks that reach it as a bit mask (bit n: block n)
+        self._scc_of: Optional[Dict[int, int]] = None
+        self._reach: List[int] = []
         try:
             blocks = list(itertools.islice(getattr(mlil, "basic_blocks", None) or [], MAX_BLOCKS + 1))
         except Exception:
@@ -561,11 +586,35 @@ class _Flow:
     def facts_blocks(self) -> Tuple[Tuple[int, Tuple[int, ...]], ...]:
         return tuple((number, tuple(self.succ[number])) for number in sorted(self.succ))
 
+    def has_dominators(self) -> bool:
+        """Whether the dominator tree is known (``False`` when computing it exceeded its budget)."""
+        if self._dom_ok is None:
+            self._dom_ok = self._compute_dominators()
+        return self._dom_ok
+
     def dominators(self, block: int) -> List[int]:
-        """``block`` and the blocks that dominate it, entry first (Cooper-Harvey-Kennedy)."""
-        if self._doms is None:
-            self._doms = self._compute_dominators()
-        return self._doms.get(block, [block])
+        """``block`` and the blocks that dominate it, entry first (Cooper-Harvey-Kennedy).
+
+        Only ``[block]`` for a block the entry does not reach, or when the dominator tree is not known."""
+        if not self.has_dominators() or block not in self._dom_depth:
+            return [block]
+        chain = [block]
+        while chain[-1] != 0:  # the blocks of the tree lead to the entry in ``depth`` steps
+            chain.append(self._idom[chain[-1]])
+        chain.reverse()
+        return chain
+
+    def dominates(self, first: int, second: int) -> bool:
+        """Whether ``first`` is ``second`` or dominates it (``False`` when the dominator tree is not known)."""
+        if first == second:
+            return True
+        if not self.has_dominators() or first not in self._dom_in or second not in self._dom_in:
+            return False
+        return self._dom_in[first] <= self._dom_in[second] and self._dom_out[second] <= self._dom_out[first]
+
+    def dom_depth(self, block: int) -> int:
+        """Depth of ``block`` in the dominator tree (the entry: 0; a block the entry does not reach: 0)."""
+        return self._dom_depth.get(block, 0) if self.has_dominators() else 0
 
     def _post_order(self, root: int, seen: Set[int]) -> List[int]:
         """Depth-first post-order of the blocks reachable from ``root`` that are not in ``seen`` (updated)."""
@@ -597,58 +646,174 @@ class _Flow:
             self._rpo = post
         return self._rpo
 
-    def _compute_dominators(self) -> Dict[int, List[int]]:
+    def _compute_dominators(self) -> bool:
+        """The immediate dominators (Cooper-Harvey-Kennedy), then the depth and the pre/post numbers of every block
+        in the dominator tree.  ``False`` when the block visits and intersection steps exceed
+        :data:`FLOW_STEPS_PER_BLOCK` per block (the tree is then unknown)."""
         order = self._post_order(0, set())
         order.reverse()
         rank = {node: number for number, node in enumerate(order)}
+        budget = FLOW_STEPS_PER_BLOCK * len(order)
+        steps = 0
         idom: Dict[int, int] = {0: 0}
         changed = True
         while changed:
             changed = False
             for node in order[1:]:
+                steps += 1
+                if steps > budget:
+                    return False
                 candidates = [pred for pred in self.preds.get(node, []) if pred in idom]
                 if not candidates:
                     continue
+                # The intersection does not depend on the order; deepest first keeps a block that many checks
+                # jump to (``if (!p) goto fail;``) linear instead of walking every check up to the first one.
+                candidates.sort(key=rank.__getitem__, reverse=True)
                 new = candidates[0]
                 for pred in candidates[1:]:
+                    if new == 0:
+                        break  # the entry dominates every block
                     left, right = new, pred
                     while left != right:
                         while rank[left] > rank[right]:
                             left = idom[left]
+                            steps += 1
                         while rank[right] > rank[left]:
                             right = idom[right]
+                            steps += 1
+                        if steps > budget:
+                            return False
                     new = left
                 if idom.get(node) != new:
                     idom[node] = new
                     changed = True
-        chains: Dict[int, List[int]] = {}
-        for node in order:
-            chain = [node]
-            while chain[-1] != 0 and len(chain) <= len(order):
-                chain.append(idom[chain[-1]])
-            chains[node] = list(reversed(chain))
-        return chains
+        children: Dict[int, List[int]] = {}
+        for node in order[1:]:
+            if node in idom:
+                children.setdefault(idom[node], []).append(node)
+        depth, enter, leave = {0: 0}, {0: 0}, {}
+        counter = 1
+        stack: List[Tuple[int, Iterator[int]]] = [(0, iter(children.get(0, [])))]
+        while stack:  # pre/post numbers: ``a`` dominates ``b`` when a's interval contains b's
+            node, kids = stack[-1]
+            child = next(kids, None)
+            if child is None:
+                stack.pop()
+                leave[node] = counter
+            else:
+                depth[child] = depth[node] + 1
+                enter[child] = counter
+                stack.append((child, iter(children.get(child, []))))
+            counter += 1
+        self._idom, self._dom_depth, self._dom_in, self._dom_out = idom, depth, enter, leave
+        return True
+
+    def _reachability(self) -> Tuple[Dict[int, int], List[int]]:
+        """Component of every block and, per component, the blocks that reach it (a bit mask).
+
+        Tarjan's strongly connected components (iterative), then one pass over the components in topological
+        order; the masks take at most (components x blocks) / 8 bytes."""
+        if self._scc_of is not None:
+            return self._scc_of, self._reach
+        number: Dict[int, int] = {}
+        low: Dict[int, int] = {}
+        pending: List[int] = []
+        on_pending: Set[int] = set()
+        scc_of: Dict[int, int] = {}
+        components: List[List[int]] = []  # sinks first (reverse topological order)
+        for root in sorted(self.succ):
+            if root in number:
+                continue
+            number[root] = low[root] = len(number)
+            pending.append(root)
+            on_pending.add(root)
+            work: List[Tuple[int, Iterator[int]]] = [(root, iter(self.succ.get(root, [])))]
+            while work:
+                node, children = work[-1]
+                child = next(children, None)
+                if child is not None:
+                    if child not in number:
+                        number[child] = low[child] = len(number)
+                        pending.append(child)
+                        on_pending.add(child)
+                        work.append((child, iter(self.succ.get(child, []))))
+                    elif child in on_pending:
+                        low[node] = min(low[node], number[child])
+                    continue
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == number[node]:
+                    component: List[int] = []
+                    while True:
+                        member = pending.pop()
+                        on_pending.discard(member)
+                        scc_of[member] = len(components)
+                        component.append(member)
+                        if member == node:
+                            break
+                    components.append(component)
+        reach = [0] * len(components)
+        for index in range(len(components) - 1, -1, -1):  # every predecessor component comes first
+            component = components[index]
+            bits = 0
+            for member in component:
+                for pred in self.preds.get(member, []):
+                    other = scc_of[pred]
+                    if other != index:
+                        # the mask of a component in a loop already holds all of its own blocks
+                        bits |= reach[other] | (1 << pred)
+            if len(component) > 1 or component[0] in self.succ.get(component[0], []):
+                for member in component:  # in a loop: every block of it reaches every other one, and itself
+                    bits |= 1 << member
+            reach[index] = bits
+        self._scc_of, self._reach = scc_of, reach
+        return scc_of, reach
+
+    def reaches(self, source: int, target: int) -> bool:
+        """Whether a path of at least one edge leads from block ``source`` to block ``target``."""
+        if source not in self.succ:
+            return False
+        scc_of, reach = self._reachability()
+        component = scc_of.get(target)
+        return component is not None and bool(reach[component] >> source & 1)
 
     def ancestors(self, block: int) -> Set[int]:
         """Blocks from which ``block`` can be reached (``block`` itself only when it is in a loop)."""
-        if block not in self._ancestors:
-            found: Set[int] = set()
-            work = list(self.preds.get(block, []))
-            while work:
-                node = work.pop()
-                if node in found:
-                    continue
-                found.add(node)
-                work.extend(self.preds.get(node, []))
-            self._ancestors[block] = found
-        return self._ancestors[block]
+        scc_of, reach = self._reachability()
+        component = scc_of.get(block)
+        if component is None:
+            return set()
+        bits = bin(reach[component])[:1:-1]  # bit n is character n
+        return {position for position, digit in enumerate(bits) if digit == "1"}
+
+
+_NO_INDEXES: FrozenSet[int] = frozenset()
+
+
+class _DefLayout:
+    """The definitions of one variable as instruction indexes (see :meth:`_FunctionScanner._def_layout`)."""
+
+    __slots__ = ("indexes", "every", "by_block")
+
+    def __init__(self, indexes: List[int], every: FrozenSet[int], by_block: Optional[Dict[int, List[int]]]) -> None:
+        self.indexes = indexes
+        self.every = every
+        self.by_block = by_block
+
+    def last_before(self, use_index: int) -> FrozenSet[int]:
+        """The last definition before ``use_index`` in address order (all of them when none is before it)."""
+        position = bisect.bisect_left(self.indexes, use_index)
+        return frozenset((self.indexes[position - 1],)) if position else self.every
 
 
 class _FunctionScanner:
     """Turn the MLIL calls of one function into :class:`ResolutionCall` records and :class:`FunctionFacts`."""
 
     def __init__(self, bv: Any, func: Any, registry: VariableRegistry, size: int,
-                 address_names: Optional[Mapping[int, str]] = None) -> None:
+                 address_names: Optional[Mapping[int, str]] = None,
+                 cancelled: Optional[Callable[[], bool]] = None) -> None:
         self.bv = bv
         self.func = func
         self.registry = registry
@@ -657,6 +822,9 @@ class _FunctionScanner:
         self.big = big_endian(bv)
         self.start = func.start
         self.address_names = dict(address_names or {})
+        self._cancelled = cancelled
+        #: The task was cancelled: the scan stopped early (see :meth:`_stopping`).
+        self.stopped = False
         self.mlil = None
         self.error: Optional[str] = None
         try:
@@ -675,9 +843,17 @@ class _FunctionScanner:
         self._stack_writes: Optional[List[Tuple[int, Optional[int], int, bytes]]] = None
         self._returned_loads: Optional[Set[Any]] = None
         # variable -> reaching definitions per block, or None when the fixpoint exceeded its budget
-        self._reaching_cache: Dict[Any, Optional[Dict[int, Set[int]]]] = {}
+        self._reaching_cache: Dict[Any, Optional[Dict[int, FrozenSet[int]]]] = {}
+        # variable identifier -> its definitions: sorted indexes, as a set, and per block (None: one has no block)
+        self._def_layouts: Dict[int, _DefLayout] = {}
         self._copy_visits = 0
         self._copy_limit_logged = False
+
+    def _stopping(self) -> bool:
+        """Whether the task was cancelled (asked until it says so; the scan then stops early)."""
+        if not self.stopped and self._cancelled is not None and self._cancelled():
+            self.stopped = True
+        return self.stopped
 
     # -- function-wide facts
     @property
@@ -716,29 +892,50 @@ class _FunctionScanner:
                 return index
         return None
 
-    def _reaching_defs(self, var: Any, defs: Sequence[Any], use_index: Optional[int]) -> Set[int]:
-        """Instruction indexes of the definitions of ``var`` that may reach the instruction ``use_index``."""
+    def _def_layout(self, var: Any, defs: Sequence[Any]) -> _DefLayout:
+        """The instruction indexes of ``defs`` (the definitions of ``var``): sorted, as a set, and per block in
+        ascending order (``None`` when one of them is in no block); kept per variable identifier."""
+        key = _var_ident(var)
+        if key is not None and key in self._def_layouts:
+            return self._def_layouts[key]
         indexes = sorted(index for index in (_index(item) for item in defs) if index is not None)
+        flow = self.flow
+        by_block: Optional[Dict[int, List[int]]] = {}
+        for index in indexes:
+            block = flow.block_of(index)
+            if block is None:
+                by_block = None
+                break
+            by_block.setdefault(block, []).append(index)  # type: ignore[union-attr]
+        layout = _DefLayout(indexes, frozenset(indexes), by_block)
+        if key is not None:
+            self._def_layouts[key] = layout
+        return layout
+
+    def _reaching_defs(self, var: Any, defs: Sequence[Any], use_index: Optional[int]) -> AbstractSet[int]:
+        """Instruction indexes of the definitions of ``var`` that may reach the instruction ``use_index``."""
+        layout = self._def_layout(var, defs)
+        indexes = layout.indexes
         if use_index is None or not indexes:
-            return set(indexes)
+            return layout.every
         flow = self.flow
         block = flow.block_of(use_index)
-        if block is None or any(flow.block_of(index) is None for index in indexes):
-            before = [index for index in indexes if index < use_index]
-            return {before[-1]} if before else set(indexes)
-        same = [index for index in indexes if flow.block_of(index) == block and index < use_index]
-        if same:
-            return {same[-1]}
+        if block is None or layout.by_block is None:
+            return layout.last_before(use_index)
+        same = layout.by_block.get(block, [])
+        position = bisect.bisect_left(same, use_index)
+        if position:
+            return frozenset((same[position - 1],))
         key = _var_ident(var) if _var_ident(var) is not None else id(var)
         if key in self._reaching_cache:
             incoming = self._reaching_cache[key]
         else:
-            incoming = self._reaching_fixpoint(flow, indexes)
+            found = self._reaching_fixpoint(flow, indexes)
+            incoming = None if found is None else {number: frozenset(items) for number, items in found.items()}
             self._reaching_cache[key] = incoming
         if incoming is None:  # the fixpoint exceeded its budget: address order, as without basic blocks
-            before = [index for index in indexes if index < use_index]
-            return {before[-1]} if before else set(indexes)
-        return set(incoming.get(block, set()))
+            return layout.last_before(use_index)
+        return incoming.get(block, _NO_INDEXES)
 
     @staticmethod
     def _reaching_fixpoint(flow: _Flow, indexes: Sequence[int]) -> Optional[Dict[int, Set[int]]]:
@@ -1037,7 +1234,9 @@ class _FunctionScanner:
         stored: Optional[Dest] = None
         returned = False
         copies = []
-        for use in self._uses(var):
+        for count, use in enumerate(self._uses(var)):
+            if count & 1023 == 1023 and self._stopping():
+                break
             if not single and def_index is not None and \
                     def_index not in self._reaching_defs(var, defs, _index(use)):
                 continue  # this use sees another definition of the variable
@@ -1068,7 +1267,7 @@ class _FunctionScanner:
                 stored = candidate
         if stored is not None:
             return stored
-        follow = depth < MAX_COPY_DEPTH
+        follow = depth < MAX_COPY_DEPTH and not self.stopped
         if follow and copies and self._copy_visits > MAX_COPY_VISITS:
             follow = False  # copies that fan out: stop following them in this function, as at the depth limit
             if not self._copy_limit_logged:
@@ -1183,23 +1382,21 @@ class _FunctionScanner:
         block = flow.block_of(call_index)
         known: Dict[int, int] = {}
         uncertain: Set[int] = set()
-        if block is None or any(item[1] is None for item in writes):
+        if block is None or any(item[1] is None for item in writes) or not flow.has_dominators():
             ordered = sorted((item for item in writes if item[0] < call_index), key=lambda item: item[0])
         else:
-            chain = flow.dominators(block)
-            depth = {number: position for position, number in enumerate(chain)}
-            ancestors = flow.ancestors(block)
             ordered = []
             for item in writes:
                 index, owner = item[0], item[1]
                 if owner == block and index < call_index:
                     ordered.append(item)
-                elif owner in depth and owner != block:
+                elif owner != block and flow.dominates(owner, block):  # type: ignore[arg-type]
                     ordered.append(item)
-                elif owner in ancestors:
+                elif flow.reaches(owner, block):  # type: ignore[arg-type]
                     for position in range(item[2], item[2] + len(item[3])):
                         uncertain.add(position)
-            ordered.sort(key=lambda item: (depth.get(item[1], len(chain)), item[0]))  # type: ignore[arg-type]
+            # outer dominators first, then address order (the call's own block is the deepest one)
+            ordered.sort(key=lambda item: (flow.dom_depth(item[1]), item[0]))  # type: ignore[arg-type]
         for _index_value, _owner, offset, data in ordered:
             for position, byte in enumerate(data):
                 known[offset + position] = byte
@@ -1373,6 +1570,8 @@ class _FunctionScanner:
         for instr in self.instructions:
             if _op(instr) not in _CALL_OPS:
                 continue
+            if self._stopping():
+                return records  # cancelled: what was found so far
             try:
                 record = self.record(instr)
             except Exception as exc:
@@ -1380,6 +1579,8 @@ class _FunctionScanner:
                 continue
             if record is not None:
                 records.append(record)
+        if self.stopped:
+            return records
         try:
             self.registry.facts[self.start] = self.facts()
         except Exception as exc:
@@ -2053,7 +2254,7 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
             func = pending[start]
             if progress is not None:
                 progress(f"scanning {getattr(func, 'name', hex(start))} ({len(scanned) + 1} functions)")
-            scanner = _FunctionScanner(bv, func, registry, size, address_names)
+            scanner = _FunctionScanner(bv, func, registry, size, address_names, cancelled=cancelled)
             found = scanner.calls()
             reason = _skip_reason(func, scanner)
             if reason and not found:
@@ -2107,8 +2308,13 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
             stubs=tuple(item for item in result.stubs if item.addr in requested),
             call_targets=tuple(item for item in result.call_targets if item.function in requested))
     analysis.result = result
-    analysis.tables = detect_pointer_table(result.resolved, pointer_size=size, min_entries=options.table_min_entries,
-                                           max_gap=options.table_max_gap, min_field_entries=1, calls=calls)
+    try:
+        analysis.tables = detect_pointer_table(result.resolved, pointer_size=size,
+                                               min_entries=options.table_min_entries, max_gap=options.table_max_gap,
+                                               min_field_entries=1, calls=calls)
+    except LimitError as exc:  # too many resolutions to group: keep them, without pointer tables
+        analysis.tables = []
+        analysis.notices.append(f"no pointer tables were detected: {exc}")
     analysis.functions = len(scanned)
     analysis.calls = len(calls)
     analysis.function_names = {start: str(getattr(func, "name", "")) for start, func in scanned.items()}
