@@ -22,8 +22,8 @@ from .core.hashes import ALGORITHMS
 from .core.normalizer import is_plausible_symbol_name
 from .core.ordinals import parse_ordinal_file
 from .core.report import results_csv, results_markdown, results_plaintext
-from .core.serialize import MAX_DOCUMENT_BYTES, ResultDocument, dump_document, loads, merge_documents, \
-    relocate_document
+from .core.serialize import MAX_DOCUMENT_BYTES, MAX_META_KEYS, ResultDocument, dump_document, loads, \
+    merge_documents, relocate_document
 from .core.specs import ResolverSpec, format_extra_resolver, parse_extra_resolver, parse_extra_resolvers
 from .core.struct_builder import detect_pointer_table
 
@@ -407,6 +407,37 @@ def _tell(text: str, *, error: bool = False) -> None:
         adapter.show_message(MENU, text, error=error)
 
 
+#: Metadata keys API Typer writes itself; they survive when a document's metadata must be cut to the limit.
+_OWN_META_KEYS = frozenset({
+    "tool", "version", "scope", "functions", "calls", "rounds", "min_confidence", "applied", "table_min_entries",
+    "table_max_gap", "hash_library_count", "hash_libraries", "updated", "updated_applied",
+    "file", "image_base", "arch", "sha256", "file_size",
+})
+
+
+def _capped_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
+    """``meta`` within :data:`~.core.serialize.MAX_META_KEYS`: foreign keys (from an imported file or older
+    results) are dropped, last first, so that storing the document cannot fail on the key count."""
+    result = dict(meta)
+    excess = len(result) - MAX_META_KEYS
+    if excess > 0:
+        for key in [key for key in reversed(list(result)) if key not in _OWN_META_KEYS][:excess]:
+            del result[key]
+    return result
+
+
+def _store_document(bv: Any, document: ResultDocument) -> None:
+    """Store ``document`` as the view's last results; when that fails (it is too large), remove the stored
+    results instead, so that an earlier run is never presented as the latest one."""
+    try:
+        adapter.store_document(bv, document)
+    except Exception as exc:  # the annotations are in place; only 'Show Last Report' / export lose out
+        adapter.log("warn", f"could not store the results in the view: {exc}")
+        adapter.clear_results(bv)
+        _tell(f"The results could not be stored in the view ({exc}). The annotations were applied, but no "
+              f"earlier results are kept as the last results either.")
+
+
 BUSY_MESSAGE = "API Typer is still working on this view; wait for it to finish (or cancel it in the status bar)."
 
 
@@ -606,11 +637,8 @@ class ResolveTask(bn.BackgroundTaskThread):
                 meta["updated"] = self.scope
                 meta["updated_applied"] = document.meta.get("applied", "")
                 stored = merge_documents(old, document, functions=[func.start for func in self.functions],
-                                         meta=meta)
-        try:
-            adapter.store_document(self.bv, stored)
-        except Exception as exc:  # the annotations are in place; only 'Show Last Report' / export lose out
-            adapter.log("warn", f"could not store the results in the view: {exc}")
+                                         meta=_capped_meta(meta))
+        _store_document(self.bv, stored)
 
     def _run(self) -> None:
         options = self.options = self.options.with_files()
@@ -1007,10 +1035,17 @@ class _ImportTask(_CommandTask):
         bv, path, options = self.bv, self.path, self.options
         try:
             source = Path(path)
-            if source.stat().st_size > MAX_DOCUMENT_BYTES:
+            status = source.stat()
+            if not stat.S_ISREG(status.st_mode):  # a directory, a device (/dev/zero) or a FIFO
+                raise ParseError(f"{source.name} is not a regular file")
+            if status.st_size > MAX_DOCUMENT_BYTES:
                 raise ParseError(f"{source.name} is larger than {MAX_DOCUMENT_BYTES} bytes")
-            document = loads(source.read_bytes())
-        except (OSError, ParseError) as exc:
+            with source.open("rb") as handle:  # bounded: the file may have grown since stat()
+                data = handle.read(MAX_DOCUMENT_BYTES + 1)
+            if len(data) > MAX_DOCUMENT_BYTES:
+                raise ParseError(f"{source.name} is larger than {MAX_DOCUMENT_BYTES} bytes")
+            document = loads(data)
+        except (OSError, ParseError, MemoryError) as exc:
             _tell(f"Cannot use {path}: {exc}", error=True)
             return None
         identity = adapter.view_identity(bv)  # hashes the whole file: once per import
@@ -1029,6 +1064,7 @@ class _ImportTask(_CommandTask):
                      "min_confidence": options.min_confidence, "applied": summary.describe(),
                      "table_min_entries": options.table_min_entries, "table_max_gap": options.table_max_gap})
         meta.update(identity)
+        meta = _capped_meta(meta)
         imported = ResultDocument(result.resolved, result.wrappers, result.unresolved, meta,
                                   outcomes=summary.outcomes, function_names=document.function_names,
                                   stubs=result.stubs, call_targets=result.call_targets, notices=document.notices,
@@ -1038,10 +1074,7 @@ class _ImportTask(_CommandTask):
         except ParseError:
             old = None
         stored = merge_documents(old, imported, meta=meta) if old is not None else imported
-        try:
-            adapter.store_document(bv, stored)
-        except Exception as exc:
-            adapter.log("warn", f"could not store the results in the view: {exc}")
+        _store_document(bv, stored)
         adapter.log("info", f"applied {len(result.resolved)} resolutions from {path}: {summary.describe()}")
         title = f"{MENU}: applied {Path(path).name}"
         if options.show_report:

@@ -101,7 +101,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert manifest["version"] == "1.0.2" and VERSION_RE.match(manifest["version"])
+    assert manifest["version"] == "1.0.3" and VERSION_RE.match(manifest["version"])
     from api_typer import __version__
 
     assert __version__ == manifest["version"]

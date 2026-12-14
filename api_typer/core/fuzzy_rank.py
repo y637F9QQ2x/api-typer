@@ -125,6 +125,16 @@ class _Query:
         self.family = _fold(normalize_api_name(text))
 
 
+def _may_share_family(family: str, folded: str) -> bool:
+    """Cheap necessary condition for ``_fold(normalize_api_name(text)) == family``.
+
+    Every normalisation step keeps a substring of the name, except that a ``Zw`` prefix becomes
+    ``Nt``, so the family key is a substring of the folded name, or ``nt`` plus one.  Skipping
+    normalize_api_name() for other candidates keeps hostile 1 KiB names from dominating a ranking.
+    """
+    return family in folded or (family.startswith("nt") and family[2:] in folded)
+
+
 def _score(query: _Query, candidate: str) -> float:
     text = candidate.strip()
     if not text or len(text) > MAX_CANDIDATE_LEN:
@@ -134,7 +144,7 @@ def _score(query: _Query, candidate: str) -> float:
     folded = _fold(text)
     if folded == query.folded:
         return EXACT_IGNORE_CASE
-    if query.family and _fold(normalize_api_name(text)) == query.family:
+    if query.family and _may_share_family(query.family, folded) and _fold(normalize_api_name(text)) == query.family:
         return SAME_FAMILY
     pattern = query.folded
     factor = 1.0

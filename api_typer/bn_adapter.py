@@ -55,7 +55,7 @@ from typing import (
 
 import binaryninja as bn
 
-from .core.errors import LimitError, ParseError
+from .core.errors import AnalysisCancelled, LimitError, ParseError
 from .core.models import (
     ADDR_OF,
     CALL,
@@ -153,6 +153,8 @@ MAX_ROUNDS = 6
 MAX_REFS_PER_ADDRESS = 50_000
 MAX_SYMBOLS = 2_000_000
 MAX_INSTRUCTIONS = 200_000
+#: MLIL instructions considered at one address by Name Pointer as API.
+MAX_INSTRUCTIONS_PER_ADDRESS = 256
 MAX_EXPR_DEPTH = 12
 MAX_COPY_DEPTH = 4
 MAX_TYPE_LIBRARIES = 512
@@ -278,15 +280,35 @@ def big_endian(bv: Any) -> bool:
 
 
 def platform_family(bv: Any) -> Optional[str]:
-    """``"windows"``, ``"linux"``, ``"darwin"`` or ``None`` from the view's platform name."""
+    """``"windows"``, ``"linux"``, ``"darwin"``, ``"freebsd"``, ``"android"`` or ``None`` from the view's
+    platform name (a Linux view whose ELF interpreter is bionic's linker counts as Android)."""
     name = str(getattr(getattr(bv, "platform", None), "name", "") or "").lower()
     if name.startswith("windows") or name.startswith("efi"):
         return "windows"
     if name.startswith(("mac", "ios", "darwin")):
         return "darwin"
-    if name.startswith(("linux", "android", "freebsd")):
-        return "linux"
+    if name.startswith("freebsd"):
+        return "freebsd"
+    if name.startswith("android"):
+        return "android"
+    if name.startswith("linux"):
+        return "android" if _android_interpreter(bv) else "linux"
     return None
+
+
+def _android_interpreter(bv: Any) -> bool:
+    """True when the ELF ``.interp`` section names bionic's dynamic linker (``/system/bin/linker``)."""
+    try:
+        section = (getattr(bv, "sections", None) or {}).get(".interp")
+        if section is None:
+            return False
+        length = min(int(section.end) - int(section.start), 64)
+        if length <= 0:
+            return False
+        data = bytes(bv.read(int(section.start), length) or b"")
+    except Exception:
+        return False
+    return data.split(b"\0", 1)[0].startswith(b"/system/bin/linker")
 
 
 class ViewMemory:
@@ -1093,8 +1115,10 @@ class _FunctionScanner:
             return self._is_var(getattr(expr, "src", None), var)
         return op == "MLIL_VAR" and _same_var(getattr(expr, "src", None), var)
 
-    def _scaled_index(self, expr: Any) -> Optional[Tuple[int, int]]:
+    def _scaled_index(self, expr: Any, depth: int = 0) -> Optional[Tuple[int, int]]:
         """``(initial, step)`` in bytes of ``i * size`` / ``i << k`` / ``j`` for a loop variable."""
+        if depth > MAX_EXPR_DEPTH:
+            return None  # a copy cycle (``v1 = v2; v2 = v1``) or a very long copy chain
         op = _op(expr)
         if op == "MLIL_VAR":
             found = self._induction(expr.src)
@@ -1102,7 +1126,7 @@ class _FunctionScanner:
                 return found
             defs = self._defs(expr.src)
             if len(defs) == 1 and _op(defs[0]) == "MLIL_SET_VAR":
-                return self._scaled_index(defs[0].src)
+                return self._scaled_index(defs[0].src, depth + 1)
             return None
         if op in ("MLIL_MUL", "MLIL_LSL"):
             pairs = [(expr.left, expr.right)] + ([(expr.right, expr.left)] if op == "MLIL_MUL" else [])
@@ -2193,8 +2217,8 @@ def _skip_reason(func: Any, scanner: _FunctionScanner) -> Optional[str]:
     return scanner.error
 
 
-def _engine(bv: Any, options: AnalysisOptions, size: int,
-            names: Optional[Dict[str, List[str]]] = None) -> ResolutionEngine:
+def _engine(bv: Any, options: AnalysisOptions, size: int, names: Optional[Dict[str, List[str]]] = None,
+            cancelled: Optional[Callable[[], bool]] = None) -> ResolutionEngine:
     tables = ordinal_tables(bv)
     for module, table in options.user_ordinals.items():
         merged = dict(tables.get(module, {}))
@@ -2203,7 +2227,8 @@ def _engine(bv: Any, options: AnalysisOptions, size: int,
     return ResolutionEngine(ViewMemory(bv), pointer_size=size, big_endian=big_endian(bv), ordinal_tables=tables,
                             extra_specs=options.extra_specs,
                             limits=EngineLimits(max_wrapper_depth=options.max_wrapper_depth),
-                            platform=platform_family(bv), export_names=names, own_exports=own_exports(bv))
+                            platform=platform_family(bv), export_names=names, own_exports=own_exports(bv),
+                            cancelled=cancelled)
 
 
 def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Optional[AnalysisOptions] = None,
@@ -2223,7 +2248,7 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
     size = pointer_size(bv)
     hashing = any(spec.hashing is not None for spec in options.extra_specs.values())
     names = export_names(bv, options.hash_libraries) if hashing else None
-    engine = _engine(bv, options, size, names)
+    engine = _engine(bv, options, size, names, cancelled)
     address_names = {spec.address: spec.name for spec in options.extra_specs.values() if spec.address is not None}
     registry = VariableRegistry()
     calls: List[ResolutionCall] = []
@@ -2265,7 +2290,14 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
                 break
             calls.extend(found)
             scanned[start] = func
-        result = engine.resolve(calls, registry.facts.values())
+        if analysis.cancelled or (cancelled is not None and cancelled()):
+            analysis.cancelled = True
+            break
+        try:
+            result = engine.resolve(calls, registry.facts.values())
+        except AnalysisCancelled:
+            analysis.cancelled = True
+            break
         if not expand or analysis.truncated or analysis.cancelled:
             break
         follow = {wrapper.addr for wrapper in result.wrappers}
@@ -2309,9 +2341,10 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
             call_targets=tuple(item for item in result.call_targets if item.function in requested))
     analysis.result = result
     try:
-        analysis.tables = detect_pointer_table(result.resolved, pointer_size=size,
-                                               min_entries=options.table_min_entries, max_gap=options.table_max_gap,
-                                               min_field_entries=1, calls=calls)
+        # the caller discards a cancelled run, so the table search is skipped
+        analysis.tables = [] if analysis.cancelled else detect_pointer_table(
+            result.resolved, pointer_size=size, min_entries=options.table_min_entries,
+            max_gap=options.table_max_gap, min_field_entries=1, calls=calls)
     except LimitError as exc:  # too many resolutions to group: keep them, without pointer tables
         analysis.tables = []
         analysis.notices.append(f"no pointer tables were detected: {exc}")
@@ -3225,6 +3258,43 @@ def _readable_data(bv: Any, address: int) -> Optional[str]:
     return None
 
 
+def _instruction_indexes_at(func: Any, mlil: Any, address: int) -> Optional[Set[int]]:
+    """Indexes of the MLIL instructions at ``address`` from Binary Ninja's address maps, without walking
+    the whole function (this runs on the UI thread); ``None`` when the maps are not available.
+
+    ``MediumLevelILFunction.get_instruction_start`` gives the first instruction at the address and the
+    run that follows it; the MLIL mapped from the LLIL at the address adds instructions placed elsewhere.
+    """
+    starter = getattr(mlil, "get_instruction_start", None)
+    if not callable(starter):
+        return None
+    try:
+        start = starter(address)
+    except Exception:
+        return None
+    indexes: Set[int] = set()
+    if isinstance(start, int) and start >= 0:
+        try:
+            count = len(mlil)
+            for index in range(start, min(count, start + MAX_INSTRUCTIONS_PER_ADDRESS)):
+                if getattr(mlil[index], "address", None) != address:
+                    break
+                indexes.add(index)
+        except Exception:
+            pass
+    getter = getattr(func, "get_llils_at", None)
+    if callable(getter):
+        try:
+            for llil in itertools.islice(getter(address) or (), MAX_INSTRUCTIONS_PER_ADDRESS):
+                for expr in itertools.islice(getattr(llil, "mlils", None) or (), MAX_INSTRUCTIONS_PER_ADDRESS):
+                    index = getattr(expr, "instr_index", None)
+                    if isinstance(index, int) and index >= 0:
+                        indexes.add(index)
+        except Exception:
+            pass
+    return indexes
+
+
 def _instructions_at(func: Any, address: int) -> List[Any]:
     try:
         mlil = func.mlil
@@ -3232,8 +3302,19 @@ def _instructions_at(func: Any, address: int) -> List[Any]:
         return []
     if mlil is None:
         return []
+    indexes = _instruction_indexes_at(func, mlil, address)
+    if indexes is not None:
+        found = []
+        for index in sorted(indexes):
+            try:
+                instr = mlil[index]
+            except Exception:
+                continue
+            if getattr(instr, "address", None) == address:
+                found.append(instr)
+        return found
     found = []
-    try:
+    try:  # no address lookup in this API: walk the function
         for instr in itertools.islice(mlil.instructions, MAX_INSTRUCTIONS):
             if getattr(instr, "address", None) == address:
                 found.append(instr)
@@ -3569,6 +3650,14 @@ def store_document(bv: Any, document: ResultDocument) -> str:
     text = dump_document(document)
     bv.store_metadata(METADATA_RESULTS, text)
     return text
+
+
+def clear_results(bv: Any) -> None:
+    """Remove the results stored by :func:`store_document` (nothing happens when there are none)."""
+    try:
+        bv.remove_metadata(METADATA_RESULTS)
+    except Exception as exc:
+        log("warn", f"cannot remove {METADATA_RESULTS}: {exc}")
 
 
 def store_results(bv: Any, result: ResolutionResult, meta: Optional[Mapping[str, Any]] = None) -> str:

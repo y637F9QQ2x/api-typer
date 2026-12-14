@@ -64,6 +64,10 @@ _VECTORCALL = re.compile(r"([^@]+)@@[0-9]+")
 _STDCALL = re.compile(r"([^@]+)@[0-9]+")
 _VERSIONED = re.compile(r"([^@]+)@@?[A-Za-z_][A-Za-z0-9_.]*")
 _MODULE_TOKEN = re.compile(r"[A-Za-z0-9_.\-]{1,255}")
+# a run of module qualifiers, each with text after its "!" and the whitespace strip() would remove
+_QUALIFIERS = re.compile(r"(?:[A-Za-z0-9_.\-]{1,255}!(?=.)\s*)+", re.DOTALL)
+# what follows the first "@" when _VECTORCALL, _STDCALL or _VERSIONED match (their group never holds an "@")
+_AT_TAIL = re.compile(r"@@[0-9]+|@[0-9]+|@@?[A-Za-z_][A-Za-z0-9_.]*")
 _CHARSET_SUFFIXES = ("_UTF8", "_A", "_W", "A", "W")
 _MODULE_EXTENSIONS = (".dll", ".exe", ".sys", ".drv", ".ocx", ".cpl", ".efi", ".scr", ".dylib")
 _SO_SUFFIX = re.compile(r"\.so(?:\.[0-9]+)*\Z")
@@ -112,6 +116,7 @@ def _build_alias_table() -> Mapping[str, str]:
 #: Identity entries pin names that the suffix rules must leave alone.
 ALIAS_TABLE: Mapping[str, str] = _build_alias_table()
 _PINNED: FrozenSet[str] = frozenset(key for key, value in ALIAS_TABLE.items() if key == value)
+_MAX_ALIAS_KEY_LEN = max(len(key) for key in ALIAS_TABLE)
 
 
 # ---------------------------------------------------------------------- helpers
@@ -165,12 +170,52 @@ def _undecorate_once(name: str) -> str:
     return name
 
 
+def _strip_front(text: str) -> str:
+    """Apply the leading rules of :func:`_undecorate_once` (module qualifier, import prefix, leading
+    underscores, each followed by ``strip()``) in one left-to-right scan.
+
+    The result is exactly where repeated ``_undecorate_once(text).strip()`` steps of those rules would
+    arrive, but a hostile name such as ``"K!" * 511 + "x"`` costs one pass instead of one copy per step.
+    ``text`` has no leading or trailing whitespace; the rules only consume characters from the front.
+    """
+    size = len(text)
+    at = text.find("@")
+    # an "@"-suffix rule outranks the underscore rule while the first "@" is still ahead
+    at_rule = at > 0 and _AT_TAIL.fullmatch(text, at) is not None
+    start = 0
+    while start < size:
+        if start == at:
+            break  # a fastcall name: left to _undecorate_once
+        match = _QUALIFIERS.match(text, start)
+        end = -1
+        if match is not None and match.end() < size:
+            end = match.end()
+        else:
+            for prefix in _IMPORT_PREFIXES:
+                if text.startswith(prefix, start) and size - start > len(prefix):
+                    end = start + len(prefix)
+                    break
+            else:
+                if text[start] != "_" or at_rule:
+                    break
+                end = start
+                while end < size and text[end] == "_":
+                    end += 1
+        while end < size and text[end].isspace():
+            end += 1
+        if end >= size:
+            break  # the step would leave nothing: undecorate() keeps the current text
+        start = end
+    return text[start:]
+
+
 def undecorate(name: Union[str, bytes]) -> str:
     """Remove linker decoration (see the module docstring); never raises for str/bytes input."""
     text = _coerce(name).strip()
     if not text or len(text) > MAX_NAME_LEN:
         return text
     for _ in range(len(text) + 1):
+        text = _strip_front(text)
         stripped = _undecorate_once(text).strip()
         if not stripped or stripped == text:
             break
@@ -238,6 +283,8 @@ def normalize_api_name(name: Union[str, bytes]) -> str:
     text = undecorate(name)
     if not text or len(text) > MAX_NAME_LEN or text.startswith("?"):
         return text
+    if len(text) > _MAX_ALIAS_KEY_LEN:
+        text = _strip_suffix_run(text)
     for _ in range(2 * len(text) + 8):
         if text in _PINNED:
             return text
@@ -248,6 +295,39 @@ def normalize_api_name(name: Union[str, bytes]) -> str:
             break
         text = candidate
     return text
+
+
+def _strip_suffix_run(text: str) -> str:
+    """The loop of :func:`normalize_api_name` for an undecorated name longer than every alias key.
+
+    Each step there copies the name and runs undecorate() to strip one suffix, so a hostile
+    ``"foo" + "W" * 1000`` costs a quadratic amount of work.  While the name is longer than every
+    alias key, neither the alias table nor the pinned names can match, and undecorate() is a no-op
+    unless a suffix exposes an ``@`` decoration (``foo@8W``); the run stops before such a step (or
+    once the name is short enough) and hands the rest back to the normal loop.
+    """
+    text = zw_to_nt(text)  # touches only the first two characters, which the suffix rules never inspect
+    first_lower = next((index for index, ch in enumerate(text) if ch in _LOWER), len(text))
+    at = text.find("@")
+    end = len(text)
+    while end > _MAX_ALIAS_KEY_LEN:
+        new_end = end
+        for suffix in _CHARSET_SUFFIXES:  # strip_charset_suffix on text[:end]
+            if text.endswith(suffix, 0, end) and end > len(suffix):
+                base = end - len(suffix)
+                if base >= 3 and text[base - 1] in _ALNUM and \
+                        not (text[base - 1] in _UPPER and first_lower >= base):
+                    new_end = base
+                break
+        if text.endswith("Ex", 0, new_end) and new_end - 2 >= 3 and text[new_end - 3] in _ALNUM:
+            new_end -= 2  # strip_ex_suffix
+        if new_end == end:
+            break
+        if at == 0 and _FASTCALL.fullmatch(text, 0, new_end) or \
+                at > 0 and _AT_TAIL.fullmatch(text, at, new_end):
+            break  # the next step needs undecorate(): left to the normal loop
+        end = new_end
+    return text[:end]
 
 
 # ---------------------------------------------------------------------- modules

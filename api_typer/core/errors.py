@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["ApiTyperError", "LimitError", "NewerVersionError", "ParseError"]
+__all__ = ["AnalysisCancelled", "ApiTyperError", "LimitError", "NewerVersionError", "ParseError"]
 
 
 class ApiTyperError(Exception):
@@ -11,6 +11,11 @@ class ApiTyperError(Exception):
 
 class ParseError(ApiTyperError, ValueError):
     """Untrusted input (memory contents, metadata, result files, settings) is malformed."""
+
+
+class AnalysisCancelled(ParseError):
+    """The caller's cancellation callback stopped a long computation (a ParseError, like every error the
+    core raises on purpose, so that callers that only expect those stay correct)."""
 
 
 class LimitError(ParseError):

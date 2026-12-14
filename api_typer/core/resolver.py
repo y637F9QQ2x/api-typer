@@ -40,9 +40,9 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from .errors import LimitError, ParseError
+from .errors import AnalysisCancelled, LimitError, ParseError
 from .hashes import HashIndex, HashSpec
 from .models import (
     ADDR_OF,
@@ -151,7 +151,12 @@ MAX_CFG_BLOCKS = 20_000
 REACHING_VISITS_PER_BLOCK = 64
 #: Most block entries kept in the reaching-definitions cache of one run (the cache is emptied beyond).
 MAX_REACHING_CACHE_BLOCKS = 1 << 20
-PLATFORMS = frozenset({"windows", "linux", "darwin"})
+#: Most callee names whose resolver spec one engine memoises (the cache is emptied beyond).
+MAX_SPEC_CACHE = 1 << 16
+#: Call sites classified between two polls of the cancellation callback.
+CANCEL_POLL_CALLS = 1024
+#: ``"freebsd"`` and ``"android"`` only change the meaning of ``dlsym`` pseudo-handles.
+PLATFORMS = frozenset({"windows", "linux", "darwin", "freebsd", "android"})
 
 _KNOWN = "known"
 _UNKNOWN = "unknown"
@@ -387,7 +392,6 @@ class _Context:
         self.reaching_cache: Dict[tuple, Optional[Dict[int, FrozenSet[int]]]] = {}
         self.reaching_cached_blocks = 0
         self.text_cache: Dict[Tuple[int, str], _Text] = {}
-        self.hash_indexes: Dict[HashSpec, HashIndex] = {}
         # carried from one iteration to the next
         self.call_apis: Dict[int, _Api] = {}
         self.symbol_apis: Dict[int, _Api] = {}
@@ -478,12 +482,14 @@ class ResolutionEngine:
     :param extra_specs: additional resolver specs by canonical name (see
         :func:`~.specs.parse_extra_resolvers`).
     :param limits: :class:`EngineLimits`.
-    :param platform: ``"windows"``, ``"linux"``, ``"darwin"`` or ``None``;
+    :param platform: ``"windows"``, ``"linux"``, ``"darwin"``, ``"freebsd"``, ``"android"`` or ``None``;
         selects the meaning of ``dlsym`` pseudo-handles.
     :param export_names: module file name -> export names, matched against
         the constants passed to hash resolvers.
     :param own_exports: ordinal -> name of the analysed binary's own exports
         (ordinals resolved in the main module).
+    :param cancelled: polled by :meth:`resolve`; returning true stops it with
+        :class:`~.errors.AnalysisCancelled`.
     """
 
     def __init__(self, memory: Union[MemorySource, bytes, bytearray, None] = None, *, pointer_size: int = 8,
@@ -491,7 +497,8 @@ class ResolutionEngine:
                  extra_specs: Optional[Mapping[str, ResolverSpec]] = None,
                  limits: Optional[EngineLimits] = None, platform: Optional[str] = None,
                  export_names: Optional[Mapping[str, Sequence[str]]] = None,
-                 own_exports: Optional[Mapping[int, str]] = None) -> None:
+                 own_exports: Optional[Mapping[int, str]] = None,
+                 cancelled: Optional[Callable[[], bool]] = None) -> None:
         if memory is None:
             memory = MemoryImage()
         elif isinstance(memory, (bytes, bytearray, memoryview)):
@@ -528,6 +535,11 @@ class ResolutionEngine:
             if isinstance(module, str) and module and not isinstance(items, (str, bytes)):
                 names[module] = tuple(item for item in items if isinstance(item, str))
         self._export_names = names
+        self._cancelled = cancelled
+        # export_names is fixed for the engine, so one index per hash spec serves every resolve() call
+        self._hash_indexes: Dict[HashSpec, HashIndex] = {}
+        # callee name -> spec (canonical_api_name is far from free on hostile names; see _lookup_spec)
+        self._spec_cache: Dict[str, Optional[ResolverSpec]] = {}
 
     @property
     def pointer_size(self) -> int:
@@ -544,7 +556,12 @@ class ResolutionEngine:
         return list(self.resolve(calls).wrappers)
 
     def resolve(self, calls: Iterable[ResolutionCall], facts: Iterable[FunctionFacts] = ()) -> ResolutionResult:
-        """Resolve every resolver call in ``calls`` (``facts`` add control flow, returns and pointer copies)."""
+        """Resolve every resolver call in ``calls`` (``facts`` add control flow, returns and pointer copies).
+
+        The engine's ``cancelled`` callback is polled between the phases of every pass and while call sites
+        are classified; when it returns true the run stops with :class:`~.errors.AnalysisCancelled`.
+        """
+        cancelled = self._cancelled
         prepared, warnings = self._prepare(calls)
         ctx = _Context(prepared, self._prepare_facts(facts))
         previous: Optional[tuple] = None
@@ -553,12 +570,21 @@ class ResolutionEngine:
         roles: Dict[int, _Role] = {}
         iterations = 0
         converged = False
+
+        def poll() -> None:
+            if cancelled is not None and cancelled():
+                raise AnalysisCancelled("resolution cancelled")
+
         for iterations in range(1, self._limits.max_iterations + 1):
+            poll()
             ctx.reset()
             self._detect_wrappers(ctx)
-            roles = self._classify_all(ctx)
+            poll()
+            roles = self._classify_all(ctx, poll)
             self._scan_string_inits(ctx, roles)
+            poll()
             self._scan_loaders(ctx, roles)
+            poll()
             resolved, unresolved, returned, extra_locals = self._resolve_all(ctx, roles)
             signature = (tuple(resolved), tuple(sorted(ctx.wrappers.items())), tuple(unresolved))
             self._update_pointers(ctx, resolved, returned, extra_locals)
@@ -765,7 +791,22 @@ class ResolutionEngine:
     def _spec_for(self, name: Optional[str], target: Optional[int] = None) -> Optional[ResolverSpec]:
         if target is not None and target in self._by_address:
             return self._by_address[target]
-        return lookup_spec(name, self._extra) if name else None
+        return self._lookup_spec(name) if name else None
+
+    def _lookup_spec(self, name: Optional[str]) -> Optional[ResolverSpec]:
+        """:func:`~.specs.lookup_spec` memoised per engine: every pass classifies every call again, and
+        undecorating a hostile 1 KiB name costs far more than a dictionary lookup."""
+        if not name or not isinstance(name, str):
+            return None
+        try:
+            return self._spec_cache[name]
+        except KeyError:
+            pass
+        spec = lookup_spec(name, self._extra)
+        if len(self._spec_cache) >= MAX_SPEC_CACHE:
+            self._spec_cache.clear()
+        self._spec_cache[name] = spec
+        return spec
 
     def _classify(self, call: ResolutionCall, ctx: _Context) -> Optional[_Role]:
         spec = self._spec_for(call.func_name, call.target)
@@ -777,14 +818,16 @@ class ResolutionEngine:
                 return _Role(wrapper.role, wrapper=wrapper)
             api = self._pointer_api(call.target_value, call.function, ctx, call)
             if api:
-                spec = lookup_spec(api.name, self._extra)
+                spec = self._lookup_spec(api.name)
         if spec is None:
             return None
         return _Role(spec.role, spec=spec)
 
-    def _classify_all(self, ctx: _Context) -> Dict[int, _Role]:
+    def _classify_all(self, ctx: _Context, poll: Optional[Callable[[], None]] = None) -> Dict[int, _Role]:
         roles = {}
-        for call in ctx.calls:
+        for index, call in enumerate(ctx.calls):
+            if poll is not None and not index % CANCEL_POLL_CALLS:
+                poll()
             role = self._classify(call, ctx)
             if role is not None:
                 roles[call.addr] = role
@@ -812,7 +855,7 @@ class ResolutionEngine:
         if role.spec is not None:
             return role.spec
         _chain, label = self._chain(role, ctx)
-        return lookup_spec(label, self._extra)
+        return self._lookup_spec(label)
 
     # ------------------------------------------------------------------ inputs
 
@@ -1120,6 +1163,16 @@ class ResolutionEngine:
     def _pseudo_handle(self, value: int, pseudo: str) -> Optional[_Module]:
         if pseudo != PSEUDO_DL:
             return _Module(None, _MAIN) if value == 0 else None
+        if self._platform == "freebsd":
+            # FreeBSD <dlfcn.h>: RTLD_NEXT -1, RTLD_DEFAULT -2, RTLD_SELF -3; a NULL handle is the caller
+            special = {0: _SELF, self._mask: _NEXT, self._mask - 1: _GLOBAL_SCOPE, self._mask - 2: _SELF}
+            return _Module(None, special[value]) if value in special else None
+        if self._platform == "android" and self._psize == 4:
+            # 32-bit bionic <dlfcn.h>: RTLD_DEFAULT 0xffffffff, RTLD_NEXT 0xfffffffe
+            if value == self._mask:
+                return _Module(None, _GLOBAL_SCOPE)
+            if value == self._mask - 1:
+                return _Module(None, _NEXT)
         if value == 0:
             return _Module(None, _GLOBAL_SCOPE)
         if value == self._mask:
@@ -1409,10 +1462,10 @@ class ResolutionEngine:
     # ------------------------------------------------------------------ resolution
 
     def _hash_index(self, ctx: _Context, spec: HashSpec) -> HashIndex:
-        index = ctx.hash_indexes.get(spec)
+        index = self._hash_indexes.get(spec)
         if index is None:
             index = HashIndex(spec, self._export_names)
-            ctx.hash_indexes[spec] = index
+            self._hash_indexes[spec] = index
         return index
 
     def _hash_text(self, inputs: _Inputs, module: _Module, ctx: _Context) -> _Text:
@@ -1691,7 +1744,7 @@ class ResolutionEngine:
             slot = self._slot_key(value, function, ctx)
             if slot is not None:
                 slot_apis.setdefault(slot, []).append(api)
-                spec = lookup_spec(api.name, self._extra)
+                spec = self._lookup_spec(api.name)
                 if slot[0] == "g" and spec is not None and spec.role in (ROLE_RESOLVE, ROLE_LOAD):
                     pointer_slots.setdefault(slot[1], set()).add(api.name)
 
@@ -1713,7 +1766,7 @@ class ResolutionEngine:
                 for position, copy in enumerate(facts.copies):
                     if (facts.start, position) in copied:
                         continue
-                    spec = lookup_spec(copy.source_name, self._extra) if copy.source_name else None
+                    spec = self._lookup_spec(copy.source_name) if copy.source_name else None
                     if spec is not None and spec.role in (ROLE_RESOLVE, ROLE_LOAD):
                         api: Optional[_Api] = _Api(spec.name, None, 1.0)
                     else:

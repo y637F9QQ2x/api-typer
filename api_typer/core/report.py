@@ -36,6 +36,8 @@ COMMENT_PREFIX = "api-typer:"
 LINK_PREFIX = "binaryninja://?expr="
 #: Rows shown per report section.
 MAX_ROWS = 2000
+#: Pointer-table members rendered as C per report (whole tables; the first table is always shown).
+MAX_TABLE_MEMBERS = 4096
 MAX_CELL = 160
 #: Outcome texts that mean the resolution was written into the view (the rest were reported only).
 APPLIED_PREFIXES = ("named ", "typed ", "applied ")
@@ -224,6 +226,16 @@ def _resolved_rows(items: Sequence[ResolvedAPI], names: Optional[Mapping[int, st
     return lines
 
 
+def _shown_tables(tables: Sequence[PointerTable]) -> Sequence[PointerTable]:
+    """The leading tables whose members fit :data:`MAX_TABLE_MEMBERS` (at least one, at most :data:`MAX_ROWS`)."""
+    members = 0
+    for count, table in enumerate(tables[:MAX_ROWS]):
+        members += len(table.entries)
+        if count and members > MAX_TABLE_MEMBERS:
+            return tables[:count]
+    return tables[:MAX_ROWS]
+
+
 def results_markdown(result: ResolutionResult, *, title: str, tables: Sequence[PointerTable] = (),
                      context: Iterable[str] = (), min_confidence: float = 0.0,
                      names: Optional[Mapping[int, str]] = None,
@@ -263,11 +275,14 @@ def results_markdown(result: ResolutionResult, *, title: str, tables: Sequence[P
         lines.append("")
     if tables:
         lines += ["## Pointer tables", ""]
-        for table in tables[:MAX_ROWS]:
+        shown = _shown_tables(tables)
+        for table in shown:
             lines += [f"### {_md(_table_title(table), 200)}", "", "```c", table.to_c(), "```", ""]
             if table.conflicts:
                 clashes = ", ".join(f"+{entry.offset:#x} {entry.name}" for entry in table.conflicts[:20])
                 lines += [f"Slots written with more than one API: {_md(clashes, 600)}", ""]
+        if len(tables) > len(shown):
+            lines += [f"{len(tables) - len(shown)} more pointer tables not shown.", ""]
     if result.unresolved:
         lines += ["## Unresolved resolver calls", "", "| Call site | Function | Resolver | Reason |",
                   "|---|---|---|---|"]
@@ -336,8 +351,11 @@ def results_plaintext(result: ResolutionResult, *, title: str, tables: Sequence[
             lines.append(f"  {_plain(_function_label(stub.addr, names or {stub.addr: stub.name or ''}))}: "
                          f"{_plain((stub.module + '!' if stub.module else '') + stub.api)}  {stub.confidence:.2f}")
         lines.append("")
-    for table in tables[:MAX_ROWS]:
+    shown = _shown_tables(tables)
+    for table in shown:
         lines += [_plain(_table_title(table), 200), table.to_c(), ""]
+    if len(tables) > len(shown):
+        lines += [f"{len(tables) - len(shown)} more pointer tables not shown.", ""]
     if result.unresolved:
         lines.append("Unresolved resolver calls:")
         for item in result.unresolved[:MAX_ROWS]:
