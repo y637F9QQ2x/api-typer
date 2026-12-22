@@ -146,3 +146,17 @@ def test_parse_hash_spec():
         algorithm = bad.pop("algorithm")
         with pytest.raises(ParseError):
             parse_hash_spec(algorithm, **bad)
+
+
+def test_hash_index_keeps_every_module_of_a_crowded_hash(monkeypatch):
+    import api_typer.core.hashes as module
+
+    spec = HashSpec("crc32")
+    names = {f"lib{index:03}.dll": ["DllMain"] for index in range(40)}  # one hash, forty exporters
+    index = HashIndex(spec, names)
+    value = compute_hash(spec, "DllMain")
+    assert len(index) == 40 and len(index.lookup(value)) == module.MAX_MATCHES  # the cap applies to the answer
+    assert index.lookup(value, ["LIB039.DLL"]) == [("lib039.dll", "DllMain")]  # past the first sixteen
+    assert index.names() == frozenset({"DllMain"})
+    monkeypatch.setattr(module, "MAX_MATCHES", 3)
+    assert [pair[0] for pair in index.lookup(value)] == ["lib000.dll", "lib001.dll", "lib002.dll"]

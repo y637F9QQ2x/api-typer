@@ -25,6 +25,7 @@ Algorithms (all inputs are the export name's bytes, see :class:`HashSpec`):
 from __future__ import annotations
 
 import binascii
+import itertools
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -46,7 +47,7 @@ _M64 = 0xFFFFFFFFFFFFFFFF
 #: Most names a :class:`HashIndex` accepts.
 MAX_NAMES = 1_000_000
 MAX_NAME_LEN = 512
-#: Most candidates reported for one hash value.
+#: Most candidates reported for one hash value (every pair is indexed; the cap applies to what is returned).
 MAX_MATCHES = 16
 CASES = frozenset({"none", "upper", "lower"})
 
@@ -261,7 +262,8 @@ class HashIndex:
         if not isinstance(names, Mapping):
             raise TypeError("names must map module names to export names")
         self.spec = spec
-        self._apis: Dict[int, List[Tuple[str, str]]] = {}
+        # hash -> canonical module -> (module, name) pairs: a module filter sees every pair of its modules
+        self._apis: Dict[int, Dict[str, Dict[Tuple[str, str], None]]] = {}  # (ordered sets of pairs)
         self._modules: Dict[int, List[str]] = {}
         count = 0
         for module, exports in names.items():
@@ -275,6 +277,7 @@ class HashIndex:
                 bucket = self._modules.setdefault(value, [])
                 if module not in bucket:
                     bucket.append(module)
+            canonical = _canon(module)
             for name in exports:
                 if not isinstance(name, str) or not 0 < len(name) <= MAX_NAME_LEN:
                     continue
@@ -283,21 +286,23 @@ class HashIndex:
                     raise LimitError(f"more than {MAX_NAMES} export names")
                 value = compute_hash(spec, name, module)
                 pair = (module, name)
-                bucket_items = self._apis.setdefault(value, [])
-                if pair not in bucket_items and len(bucket_items) < MAX_MATCHES:
-                    bucket_items.append(pair)
+                self._apis.setdefault(value, {}).setdefault(canonical, {})[pair] = None
 
     def __len__(self) -> int:
-        return sum(len(items) for items in self._apis.values())
+        return sum(len(items) for bucket in self._apis.values() for items in bucket.values())
 
     def lookup(self, value: int, modules: Optional[Sequence[str]] = None) -> List[Tuple[str, str]]:
         """``(module, name)`` pairs whose hash is ``value``, optionally only from ``modules``."""
         if not isinstance(value, int) or isinstance(value, bool):
             return []
-        found = list(self._apis.get(value & self.spec.mask, ()))
-        if modules:
-            wanted = {_canon(module) for module in modules}
-            found = [pair for pair in found if _canon(pair[0]) in wanted]
+        bucket = self._apis.get(value & self.spec.mask, {})
+        wanted = {_canon(module) for module in modules} if modules else None
+        found: List[Tuple[str, str]] = []
+        for canonical, pairs in bucket.items():
+            if wanted is None or canonical in wanted:
+                found.extend(itertools.islice(pairs, MAX_MATCHES - len(found)))
+                if len(found) >= MAX_MATCHES:
+                    break
         return found
 
     def lookup_module(self, value: int) -> List[str]:
@@ -307,7 +312,8 @@ class HashIndex:
         return list(self._modules.get(value & self.spec.mask, ()))
 
     def names(self) -> FrozenSet[str]:
-        return frozenset(name for items in self._apis.values() for _module, name in items)
+        return frozenset(name for bucket in self._apis.values() for items in bucket.values()
+                         for _module, name in items)
 
 
 def _canon(module: str) -> str:

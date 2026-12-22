@@ -157,3 +157,32 @@ def test_relocate_moves_every_address():
     assert relocate_document(loaded, -0x100, pointer_size=4).resolved[0].call_site == 0xFFFFFF01
     with pytest.raises(ValueError):
         relocate_document(loaded, 1, pointer_size=2)
+
+
+def test_a_function_run_drops_the_stale_wrappers_stubs_and_skips_of_its_functions():
+    old = full_document()  # WRAPPER at 0x403000, STUB at 0x407000, 0x404000 not scanned
+    rescan = ResultDocument((), (), (), {"scope": "functions"})  # the rescan found none of them again
+    merged = merge_documents(old, rescan, functions=[0x403000, 0x407000, 0x404000])
+    assert merged.wrappers == () and merged.stubs == () and merged.skipped == ()
+    assert merged.candidates == old.candidates  # a function run does not search for hand-written resolvers
+    elsewhere = merge_documents(old, rescan, functions=[0x401000])
+    assert elsewhere.wrappers == (WRAPPER,) and elsewhere.stubs == (STUB,) and elsewhere.skipped == old.skipped
+    imported = merge_documents(old, rescan)  # an imported file replaces call sites only
+    assert imported.wrappers == (WRAPPER,) and imported.stubs == (STUB,) and imported.skipped == old.skipped
+
+
+def test_merged_notices_keep_the_newest_run_and_say_what_was_dropped():
+    from api_typer.core.serialize import MAX_META_TEXT, MAX_NOTICES
+
+    old = ResultDocument(notices=tuple(f"old notice {index}" for index in range(MAX_NOTICES)))
+    new = ResultDocument(notices=("more than 4000 resolutions; the rest was not resolved", "did not settle"))
+    merged = merge_documents(old, new, functions=[0x401000])
+    assert len(merged.notices) == MAX_NOTICES
+    assert merged.notices[:2] == new.notices  # the newest warnings survive the cap
+    assert merged.notices[-1] == "at least 3 further notices entries were dropped " \
+                                 f"(at most {MAX_NOTICES} are kept)"
+    again = loads(dump_document(merged))  # the capped list still fits the stored format
+    assert again.notices == merged.notices
+    shortened = json.loads(dumps(notices=["y" * (MAX_META_TEXT + 1)]))["notices"]
+    assert shortened == ["y" * MAX_META_TEXT,
+                         f"1 notices entries were longer than {MAX_META_TEXT} characters and were shortened"]

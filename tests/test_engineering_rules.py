@@ -294,3 +294,54 @@ def test_the_fake_api_is_the_one_under_test():
     import binaryninja
 
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+CLOCKS = {"perf_counter", "monotonic", "process_time", "time"}
+PERF_GATE = "API_TYPER_PERF"
+
+
+def _is_clock_delta(node: ast.AST) -> bool:
+    return isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub) and any(
+        isinstance(item, ast.Call) and isinstance(item.func, ast.Attribute) and item.func.attr in CLOCKS
+        for item in ast.walk(node.left))
+
+
+def _ungated_clock_asserts(source: str) -> list:
+    """Line numbers of clock deltas compared with a number outside an ``API_TYPER_PERF`` gate."""
+    tree = ast.parse(source)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    deltas = {target.id for node in ast.walk(tree) if isinstance(node, ast.Assign) and _is_clock_delta(node.value)
+              for target in node.targets if isinstance(target, ast.Name)}
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        sides = [node.left] + list(node.comparators)
+        timed = any(_is_clock_delta(side) or (isinstance(side, ast.Name) and side.id in deltas) for side in sides)
+        numeric = any(isinstance(side, ast.Constant) and isinstance(side.value, (int, float)) for side in sides)
+        if not timed or not numeric:
+            continue
+        gated, current = False, node
+        while current in parents and not gated:
+            current = parents[current]
+            if isinstance(current, ast.If) and PERF_GATE in ast.unparse(current.test):
+                gated = True
+            elif isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                gated = any(PERF_GATE in ast.unparse(decorator) for decorator in current.decorator_list)
+        if not gated:
+            found.append(node.lineno)
+    return found
+
+
+def test_the_clock_check_finds_an_ungated_budget():
+    sample = ("import os, time\nstarted = time.perf_counter()\nelapsed = time.perf_counter() - started\n"
+              "assert elapsed < 30\nassert time.perf_counter() - started < 5\n"
+              "if os.environ.get('API_TYPER_PERF') == '1':\n    assert elapsed < 30\n")
+    assert _ungated_clock_asserts(sample) == [4, 5]
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_wall_clock_budget_outside_the_perf_gate(path):
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    assert _ungated_clock_asserts(source) == [], f"{_rel(path)}: gate the clock comparison behind {PERF_GATE}"

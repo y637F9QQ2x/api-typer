@@ -247,7 +247,8 @@ def _register_settings() -> None:
             adapter.log("warn", f"setting {_key(name)} could not be registered; its default is used")
 
 
-def _load_ordinal_file(path: str) -> Dict[str, Dict[int, str]]:
+def _load_ordinal_file(path: str, problems: Optional[List[str]] = None) -> Dict[str, Dict[int, str]]:
+    """The tables of the ordinal file at ``path``; what was skipped or merged is logged and added to ``problems``."""
     if not path:
         return {}
     try:
@@ -261,7 +262,14 @@ def _load_ordinal_file(path: str) -> Dict[str, Dict[int, str]]:
             data = handle.read(MAX_ORDINAL_FILE_BYTES + 1)
         if len(data) > MAX_ORDINAL_FILE_BYTES:
             raise ParseError(f"larger than {MAX_ORDINAL_FILE_BYTES} bytes")
-        return parse_ordinal_file(data)
+        found: List[str] = []
+        tables = parse_ordinal_file(data, found)
+        for message in found:
+            note = f"{_key('ordinalFile')}: {path}: {message}"
+            adapter.log("warn", note)
+            if problems is not None:
+                problems.append(note[:1000])
+        return tables
     except (OSError, ParseError, MemoryError) as exc:
         adapter.log("warn", f"{_key('ordinalFile')}: cannot use {path}: {exc}")
         return {}
@@ -291,12 +299,16 @@ class Options:
     hash_libraries: Tuple[str, ...] = ()
     #: Path of the ordinal file (the 'Additional ordinal names' setting); read by :meth:`with_files`.
     ordinal_file: str = ""
+    #: What reading the ordinal file skipped or merged (shown with the run's notices).
+    ordinal_notices: Tuple[str, ...] = ()
 
     def with_files(self) -> "Options":
         """These options with the ordinal file read (call it in a background task: the file may be large)."""
         if not self.ordinal_file or self.user_ordinals:
             return self
-        return dataclasses.replace(self, user_ordinals=_load_ordinal_file(self.ordinal_file))
+        problems: List[str] = []
+        tables = _load_ordinal_file(self.ordinal_file, problems)
+        return dataclasses.replace(self, user_ordinals=tables, ordinal_notices=tuple(problems))
 
     @property
     def apply_options(self) -> adapter.ApplyOptions:
@@ -382,7 +394,18 @@ def _view_name(bv: Any) -> str:
 
 
 def _view_key(bv: Any) -> int:
-    return id(getattr(bv, "file", None) or bv)
+    """Key of the view's file for the one-task-per-view guard.
+
+    Binary Ninja builds a new ``FileMetadata`` wrapper for every command, so the key is the wrapper's hash
+    (the address of the core object), not its ``id``.
+    """
+    file = getattr(bv, "file", None)
+    if file is None:
+        return id(bv)
+    try:
+        return hash(file)
+    except TypeError:  # an unhashable stand-in
+        return id(file)
 
 
 def _running(bv: Any) -> Optional[Any]:
@@ -653,7 +676,7 @@ class ResolveTask(bn.BackgroundTaskThread):
         self.progress = f"{MENU}: annotating {len(result.resolved)} resolutions"
         self.summary = adapter.apply_results(self.bv, result, analysis.tables, options.apply_options,
                                              analysis.registry)
-        notices = _run_notices(analysis)
+        notices = _run_notices(analysis) + list(options.ordinal_notices)
         guidance = [NO_SEEDS_GUIDANCE] if self.functions is None and analysis.seeds == 0 else []
         meta = self._meta(analysis, self.summary)
         document = adapter.document_from_analysis(analysis, self.summary, meta, notices=notices, guidance=guidance)
@@ -1071,7 +1094,11 @@ class _ImportTask(_CommandTask):
                                   guidance=document.guidance, aliases=document.aliases)
         try:
             old = adapter.load_results(bv)
-        except ParseError:
+        except NewerVersionError as exc:  # this build cannot merge into them
+            adapter.log("warn", f"replacing the stored results of a newer API Typer: {exc}")
+            old = None
+        except ParseError as exc:
+            adapter.log("warn", f"replacing the damaged stored results: {exc}")
             old = None
         stored = merge_documents(old, imported, meta=meta) if old is not None else imported
         _store_document(bv, stored)

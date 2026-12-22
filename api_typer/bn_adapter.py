@@ -1648,11 +1648,12 @@ def _query_metadata(library: Any, key: str) -> Any:
         return None
 
 
-def ordinal_tables(bv: Any) -> Dict[str, Dict[int, str]]:
+def ordinal_tables(bv: Any, problems: Optional[List[str]] = None) -> Dict[str, Dict[int, str]]:
     """Module -> {ordinal: name} from the ``ordinals`` metadata of the view's type libraries.
 
     The metadata is either the table itself or the name of another metadata
-    key holding it (``"ordinals" -> "ordinals_10_0"``).
+    key holding it (``"ordinals" -> "ordinals_10_0"``).  Entries the tables
+    skip are logged at warn level and described in ``problems`` when given.
     """
     tables: Dict[str, Dict[int, str]] = {}
     for library in _type_libraries(bv):
@@ -1664,11 +1665,17 @@ def ordinal_tables(bv: Any) -> Dict[str, Dict[int, str]]:
             metadata = _query_metadata(library, metadata)
         if metadata is None:
             continue
+        found: List[str] = []
         try:
-            table = parse_ordinal_table(metadata)
+            table = parse_ordinal_table(metadata, found)
         except ParseError as exc:
             log("debug", f"ignoring the ordinal table of {library.name}: {exc}")
             continue
+        for message in found:
+            note = f"the ordinal table of the type library {module}: {message}"
+            log("warn", note)
+            if problems is not None:
+                problems.append(note)
         if table:
             tables[module] = table
     return tables

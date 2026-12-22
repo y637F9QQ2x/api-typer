@@ -87,3 +87,23 @@ def test_parse_ordinal_file():
             parse_ordinal_file(bad)
     with pytest.raises(LimitError):
         parse_ordinal_file({f"m{i}.dll": {} for i in range(600)})
+
+
+def test_ordinal_parsing_reports_what_it_skips_and_merges():
+    from api_typer.core.ordinals import parse_ordinal_table
+
+    problems = []
+    table = parse_ordinal_table({"9": "htons", "0": "Zero", "x": "Bad", "10": "bad name", 9: "htons2"}, problems)
+    assert table == {9: "htons2"}
+    assert problems == ["4 of 5 ordinal entries were skipped (an invalid or repeated ordinal, or an implausible name)"]
+    quiet = []
+    assert parse_ordinal_table({"1": "One"}, quiet) == {1: "One"} and quiet == []
+    found = []
+    tables = parse_ordinal_file({"MFC42.DLL": {"1": "First", "2": "Two"}, "mfc42.dll": {"2": "Second", "3": "Third",
+                                                                                         "4": "no good"}}, found)
+    assert tables == {"mfc42": {1: "First", 2: "Second", 3: "Third"}}  # merged, not replaced
+    assert found == ["mfc42.dll: 1 of 3 ordinal entries were skipped (an invalid or repeated ordinal, or an "
+                     "implausible name)",
+                     "MFC42.DLL and mfc42.dll are both the module 'mfc42': their tables were merged (1 ordinals "
+                     "named differently use the names of mfc42.dll)"]
+    assert parse_ordinal_file({"a.dll": {"1": "One"}, "A.DLL": {"2": "Two"}}) == {"a": {1: "One", 2: "Two"}}

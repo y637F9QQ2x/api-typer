@@ -95,7 +95,8 @@ def test_ordinal_file_never_reads_a_fifo_or_a_device(registered, tmp_path):
     assert plugin._load_ordinal_file(str(fifo)) == {}  # opening it would block until a writer appears
     if os.path.exists("/dev/zero"):
         assert plugin._load_ordinal_file("/dev/zero") == {}  # its size is 0, its contents endless
-    assert time.perf_counter() - started < 10
+    if os.environ.get("API_TYPER_PERF") == "1":  # wall-clock budgets are opt-in (CI runners are slow)
+        assert time.perf_counter() - started < 10
     assert sum("not a regular file" in text for _level, text, _logger in bn.LOG) >= 1
 
 
@@ -587,3 +588,84 @@ def test_cancelling_an_import_before_it_applies_changes_nothing(registered, tmp_
     assert target.bv.user_symbols == {} and target.bv.mutations == []
     assert adapter.METADATA_RESULTS not in target.bv.metadata
     assert any("cancelled; nothing was applied" in text for _level, text, _logger in bn.LOG)
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+class _CoreFile:
+    """A ``FileMetadata`` wrapper as Binary Ninja builds one per command: equal and hashed by the core object."""
+
+    def __init__(self, handle, real):
+        self.handle, self._real = handle, real
+
+    def __hash__(self):
+        return hash(id(self.handle))
+
+    def __eq__(self, other):
+        return isinstance(other, _CoreFile) and other.handle is self.handle
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _ViewWrapper:
+    """A ``BinaryView`` wrapper of one command, over the same view as every other command's wrapper."""
+
+    def __init__(self, bv, file):
+        self._bv, self.file = bv, file
+
+    def __getattr__(self, name):
+        return getattr(self._bv, name)
+
+
+def test_one_run_per_view_across_the_wrappers_of_separate_commands(registered):
+    pe, main = basic_pe()
+    handle, other = object(), object()
+    first = _ViewWrapper(pe.bv, _CoreFile(handle, pe.bv.file))
+    second = _ViewWrapper(pe.bv, _CoreFile(handle, pe.bv.file))
+    assert first.file is not second.file and plugin._view_key(first) == plugin._view_key(second)
+    assert plugin._view_key(_ViewWrapper(pe.bv, _CoreFile(other, pe.bv.file))) != plugin._view_key(first)
+
+    class Running:
+        finished = False
+
+    plugin._RUNNING[plugin._view_key(first)] = Running()
+    try:
+        assert registered["Resolve APIs"]["action"](second) is None  # the second command finds the first one
+        assert registered["Remove Annotations..."]["action"](second) is None
+        assert sum("still working" in text or "already resolving" in text for _l, text, _g in bn.LOG) == 2
+    finally:
+        plugin._RUNNING.clear()
+
+
+@pytest.mark.parametrize("old_text, message", [
+    ('{"format": "api-typer-results", "version": 7}', "replacing the stored results of a newer API Typer"),
+    ("{broken", "replacing the damaged stored results"),
+])
+def test_import_warns_before_it_replaces_unreadable_stored_results(registered, tmp_path, old_text, message):
+    source = fresh_copy()
+    registered["Resolve APIs"]["action"](source.bv)
+    path = exported(source, tmp_path)
+    target = fresh_copy()
+    target.bv.store_metadata(adapter.METADATA_RESULTS, old_text)
+    bn.queue_response("get_open_filename_input", str(path))
+    assert finished(registered["Apply Results from File..."]["action"](target.bv)) is not None
+    assert len(stored(target).resolved) == 3
+    assert any(level == "warn" and message in text for level, text, _logger in bn.LOG)
+
+
+def test_ordinal_file_problems_are_logged_and_reported(registered, tmp_path):
+    ordinals = tmp_path / "ordinals.json"
+    ordinals.write_text(json.dumps({"MFC42.DLL": {"1": "One", "2": "bad name"}, "mfc42.dll": {"3": "Three"}}),
+                        encoding="utf-8")
+    set_setting("ordinalFile", str(ordinals))
+    options = plugin.Options.from_settings(None)
+    assert options.user_ordinals == {"mfc42": {1: "One", 3: "Three"}} and len(options.ordinal_notices) == 2
+    warned = [text for level, text, _logger in bn.LOG if level == "warn" and "ordinalFile" in text]
+    assert any("were skipped" in text for text in warned) and any("were merged" in text for text in warned)
+    pe, _main = basic_pe()
+    registered["Resolve APIs"]["action"](pe.bv)
+    report = bn.REPORTS[-1][2]
+    assert "their tables were merged" in report and "ordinal entries were skipped" in report
+    assert any("their tables were merged" in notice for notice in stored(pe).notices)

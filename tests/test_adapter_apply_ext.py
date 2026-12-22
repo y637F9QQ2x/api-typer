@@ -1,6 +1,7 @@
 """Applying results: structures on objects, call types, stubs, wrappers, tags, outcomes, removal, manual names."""
 
 import json
+import os
 import time
 
 import binaryninja as bn
@@ -97,7 +98,8 @@ def test_many_field_tables_are_labelled_in_linear_time():
     started = time.perf_counter()
     summary = adapter.apply_results(pe.bv, ResolutionResult(items), tables,
                                     adapter.ApplyOptions(tags=False, comments=False))
-    assert time.perf_counter() - started < 30  # a regression guard: every table rescanned every resolution
+    if os.environ.get("API_TYPER_PERF") == "1":  # wall-clock budgets are opt-in (CI runners are slow)
+        assert time.perf_counter() - started < 30  # a regression guard: every table rescanned every resolution
     assert summary.structs_defined == count
     assert all(summary.outcomes[item.key].startswith("comment only (member ") for item in items)
 

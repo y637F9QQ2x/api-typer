@@ -14,7 +14,7 @@ licence status of data extracted from those files is uncertain.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Mapping, Optional
+from typing import List, Mapping, Optional
 
 from .errors import LimitError, ParseError
 from .normalizer import c_identifier, canonical_module, is_plausible_api_name
@@ -67,13 +67,14 @@ def ordinal_placeholder(module: Optional[str], ordinal: int) -> str:
     return f"Ordinal_{ordinal}"
 
 
-def parse_ordinal_table(obj: object) -> dict:
+def parse_ordinal_table(obj: object, problems: Optional[List[str]] = None) -> dict:
     """Validate an ordinal table from an untrusted source.
 
     Accepts a mapping of ordinals (``int`` or decimal ``str`` such as the
     ``{"9": "htons"}`` tables in Binary Ninja type-library metadata) to export
     names.  Entries with an invalid ordinal or an implausible name are
-    skipped; a non-mapping raises :class:`ParseError` and an oversized table
+    skipped (counted in a message appended to ``problems`` when given); a
+    non-mapping raises :class:`ParseError` and an oversized table
     :class:`LimitError`.
     """
     if not isinstance(obj, Mapping):
@@ -81,27 +82,38 @@ def parse_ordinal_table(obj: object) -> dict:
     if len(obj) > MAX_TABLE_ENTRIES:
         raise LimitError(f"ordinal table has more than {MAX_TABLE_ENTRIES} entries")
     table = {}
+    skipped = 0
     for key, name in obj.items():
         if _is_int(key):
             ordinal = key
         elif isinstance(key, str) and 0 < len(key) <= 5 and key.isascii() and key.isdigit():
             ordinal = int(key)
         else:
+            skipped += 1
             continue
         if not 0 < ordinal <= MAX_ORDINAL or not isinstance(name, str) or not is_plausible_api_name(name):
+            skipped += 1
             continue
+        if ordinal in table:  # "9" and 9 in one table: the later entry is used
+            skipped += 1
         table[ordinal] = name
+    if skipped and problems is not None:
+        problems.append(f"{skipped} of {len(obj)} ordinal entries were skipped (an invalid or repeated ordinal, "
+                        f"or an implausible name)")
     return dict(sorted(table.items()))
 
 
 MAX_ORDINAL_MODULES = 512
 
 
-def parse_ordinal_file(data: object) -> dict:
+def parse_ordinal_file(data: object, problems: Optional[List[str]] = None) -> dict:
     """Validate a user ordinal file: ``{"module.dll": {"115": "Name", ...}, ...}`` (JSON text or a mapping).
 
     Module names are canonicalised (``"MFC42.DLL"`` -> ``"mfc42"``); each
-    table is checked with :func:`parse_ordinal_table`.  Raises
+    table is checked with :func:`parse_ordinal_table`.  Tables of names that
+    canonicalise to the same module are merged (the later entry wins for an
+    ordinal both give).  Skipped entries and merged modules are described in
+    messages appended to ``problems`` when given.  Raises
     :class:`ParseError` for malformed input.
     """
     if isinstance(data, (str, bytes, bytearray)):
@@ -112,15 +124,31 @@ def parse_ordinal_file(data: object) -> dict:
         raise ParseError("an ordinal file must map module names to ordinal tables")
     if len(data) > MAX_ORDINAL_MODULES:
         raise LimitError(f"more than {MAX_ORDINAL_MODULES} modules in the ordinal file")
-    tables = {}
+    tables: dict = {}
+    first = {}
     for module, table in data.items():
         if not isinstance(module, str):
             raise ParseError("module names must be strings")
         key = canonical_module(module)
         if not key:
             raise ParseError(f"{module!r} is not a module name")
+        found: List[str] = []
         try:
-            tables[key] = parse_ordinal_table(table)
+            parsed = parse_ordinal_table(table, found)
         except ParseError as exc:
             raise ParseError(f"{module}: {exc}") from None
+        if problems is not None:
+            problems.extend(f"{module}: {message}" for message in found)
+        if key in tables:
+            replaced = sum(1 for ordinal, name in parsed.items() if tables[key].get(ordinal, name) != name)
+            if problems is not None:
+                problems.append(f"{first[key]} and {module} are both the module {key!r}: their tables were merged"
+                                + (f" ({replaced} ordinals named differently use the names of {module})"
+                                   if replaced else ""))
+            merged = dict(tables[key])
+            merged.update(parsed)
+            parsed = dict(sorted(merged.items()))
+        else:
+            first[key] = module
+        tables[key] = parsed
     return tables

@@ -101,7 +101,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert manifest["version"] == "1.0.3" and VERSION_RE.match(manifest["version"])
+    assert manifest["version"] == "1.0.4" and VERSION_RE.match(manifest["version"])
     from api_typer import __version__
 
     assert __version__ == manifest["version"]
@@ -149,6 +149,7 @@ def test_pyproject_configures_the_tools_and_enforces_core_coverage():
 def test_ci_runs_the_suite_on_every_platform_and_python():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # macOS runners are scarce: a queued job is cancelled and fails the run
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci and "fail-fast: false" in ci
     assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

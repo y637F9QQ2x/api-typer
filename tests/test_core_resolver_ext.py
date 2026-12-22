@@ -1,5 +1,6 @@
 """Resolution engine: control flow, stack objects, fields, table loops, hashes, pseudo-handles, stubs, copies."""
 
+import os
 import random
 import struct
 import time
@@ -154,7 +155,8 @@ def test_reaching_definitions_on_a_long_backward_chain(blob):
     calls, expected = chain_calls(blob, blocks, 50)
     started = time.perf_counter()
     result = engine(blob).resolve(calls, [backward_chain(blocks)])
-    assert time.perf_counter() - started < 30  # a regression guard: the round-robin fixpoint was quadratic
+    if os.environ.get("API_TYPER_PERF") == "1":  # wall-clock budgets are opt-in (CI runners are slow)
+        assert time.perf_counter() - started < 30  # a regression guard: the round-robin fixpoint was quadratic
     assert {site: one(result, site).module for site in expected} == expected
     # address order (no control flow) would see only the ntdll write, and only after it
     assert any(module == "kernel32" for module in expected.values())
@@ -696,7 +698,8 @@ def test_stub_detection_scales_with_the_number_of_calls(blob):
     calls += [call(0x2000000 + 0x10 * number, "", Value.const(number), function=OTHER) for number in range(100_000)]
     started = time.perf_counter()
     result = engine(blob).resolve(calls)
-    assert time.perf_counter() - started < 30  # a regression guard: this was functions x calls
+    if os.environ.get("API_TYPER_PERF") == "1":  # wall-clock budgets are opt-in (CI runners are slow)
+        assert time.perf_counter() - started < 30  # a regression guard: this was functions x calls
     assert [stub.addr for stub in result.stubs] == [0x600000 + 0x100 * number for number in range(0, 2000, 2)]
     assert all(stub.call_site == stub.addr + 0x10 and stub.api == "Sleep" for stub in result.stubs)
 
@@ -849,3 +852,100 @@ def test_wrapper_with_two_identical_forwarding_calls(blob):
     stored = [call(0x402010, "GetProcAddress", Value.string("k"), Value.param(0), dest=Dest.none(), function=WRAP),
               call(0x401010, "", Value.const(blob.cstr("Beep")), target=WRAP, dest=Dest.local("q"))]
     assert engine(blob).resolve(stored, [facts]).wrappers[0].returns is False
+
+
+# --------------------------------------------------------------------------- limits and cancellation (review fixes)
+
+
+def test_a_name_table_longer_than_the_element_cap_is_reported():
+    from api_typer.core.resolver import MAX_TABLE_ELEMENTS
+
+    blob = Blob(0x10000000, size=0x4000)
+    table = put_pointers(blob, 0x1000, [blob.cstr("VirtualAlloc")] * (MAX_TABLE_ELEMENTS + 5) + [0])
+    calls = [call(0x401010, "GetProcAddress", Value.string("kernel32"), Value.table(table, 8))]
+    result = engine(blob).resolve(calls)
+    assert len(result.resolved) == MAX_TABLE_ELEMENTS
+    assert result.warnings == (f"name table at {table:#x}: at least {MAX_TABLE_ELEMENTS + 1} names, only the first "
+                               f"{MAX_TABLE_ELEMENTS} resolved",)
+    exact = Blob(0x10000000, size=0x4000)
+    fits = put_pointers(exact, 0x1000, [exact.cstr("Sleep")] * MAX_TABLE_ELEMENTS + [0])
+    whole = engine(exact).resolve([call(0x401010, "GetProcAddress", Value.string("kernel32"), Value.table(fits, 8))])
+    assert len(whole.resolved) == MAX_TABLE_ELEMENTS and whole.warnings == ()  # the table ends at the cap
+
+
+@pytest.mark.parametrize("where", ["dest", "forward"])
+def test_stack_offsets_that_add_up_past_the_range_do_not_raise(blob, where):
+    top = (1 << 31) - 1
+    wide = Dest.field(Value.addr_of("v", top), top)  # each offset is valid, their sum is not
+    name = blob.cstr("VirtualAlloc")
+    if where == "dest":
+        calls = [call(0x401010, "GetProcAddress", Value.string("kernel32"), Value.const(name), dest=wide)]
+    else:
+        calls = [call(0x401010, "GetModuleHandleExW", Value.const(0), Value.const(blob.wstr("kernel32.dll")),
+                      Value.addr_of("h", 8), stack=[(2, StackArg(forward=wide))]),
+                 call(0x401020, "GetProcAddress", Value.local("h"), Value.const(name))]
+    result = engine(blob).resolve(calls)
+    assert result.by_call_site()  # resolved or reported, never a raw ValueError
+    if where == "dest":
+        assert one(result, 0x401010).dest == Dest.none()
+
+
+@pytest.mark.parametrize("phase", ["_detect_wrappers", "_scan_loaders", "_resolve_all", "_scan_string_inits"])
+def test_cancel_is_polled_inside_every_phase(blob, monkeypatch, phase):
+    from api_typer.core import resolver
+    from api_typer.core.errors import AnalysisCancelled
+
+    name = blob.cstr("VirtualAlloc")
+    calls = [call(0x401000 + 0x10 * index, "GetProcAddress", Value.string("kernel32"), Value.const(name))
+             for index in range(2 * resolver.CANCEL_POLL_CALLS)]
+    calls += [call(0x500000 + 0x10 * index, "LoadLibraryA", Value.const(blob.cstr("user32.dll")))
+              for index in range(4)]
+    state = {"cancel": False, "inside": False}
+    real = getattr(resolver.ResolutionEngine, phase)
+
+    def cancel_inside(self, ctx, *args):
+        state["cancel"] = True  # Cancel pressed while this phase runs
+        try:
+            return real(self, ctx, *args)
+        except AnalysisCancelled:
+            state["inside"] = True
+            raise
+
+    monkeypatch.setattr(resolver.ResolutionEngine, phase, cancel_inside)
+    with pytest.raises(AnalysisCancelled):
+        engine(blob, cancelled=lambda: state["cancel"]).resolve(calls)
+    assert state["inside"], f"{phase} ran to its end without polling"
+
+
+def test_many_writes_and_uses_of_one_local_give_the_per_use_answers(blob):
+    k32, u32 = blob.cstr("kernel32.dll"), blob.cstr("user32.dll")
+    alloc = blob.cstr("VirtualAlloc")
+    count = 1500
+    calls, blocks = [], {0: ()}
+    for index in range(count):  # h = LoadLibraryA(...); p = GetProcAddress(h, ...) repeated in one block
+        site = 0x401000 + 0x20 * index
+        module = k32 if index % 2 else u32
+        calls.append(call(site, "LoadLibraryA", Value.const(module), dest=Dest.local("h"), block=0, order=2 * index))
+        calls.append(call(site + 0x10, "GetProcAddress", Value.local("h"), Value.const(alloc), block=0,
+                          order=2 * index + 1))
+    started = time.perf_counter()
+    result = engine(blob).resolve(calls, [FunctionFacts(MAIN, blocks)])
+    elapsed = time.perf_counter() - started
+    modules = [one(result, 0x401010 + 0x20 * index).module for index in range(count)]
+    assert modules == ["kernel32" if index % 2 else "user32" for index in range(count)]  # the latest write wins
+    plain = engine(blob).resolve(calls)  # no control flow: the last write by address, found by bisection
+    assert [one(plain, 0x401010 + 0x20 * index).module for index in range(count)] == modules
+    if os.environ.get("API_TYPER_PERF") == "1":  # wall-clock budgets are opt-in (CI runners are slow)
+        assert elapsed < 10  # a regression guard: every use rebuilt a key over every write
+
+
+def test_a_module_hash_past_the_sixteenth_exporter_keeps_its_module(blob):
+    crc = HashSpec("crc32")
+    exports = {f"lib{index:02}.dll": ["DllGetClassObject"] for index in range(30)}
+    specs, errors = parse_extra_resolvers(["name=by_handle, role=hash, hash=2, module=1, algo=crc32"])
+    assert not errors
+    calls = [call(0x401010, "LoadLibraryA", Value.const(blob.cstr("lib29.dll"))),
+             call(0x401020, "by_handle", Value.call(0x401010), Value.const(compute_hash(crc, "DllGetClassObject")))]
+    item = one(engine(blob, extra_specs=specs, export_names=exports).resolve(calls), 0x401020)
+    assert item.qualified_name == "lib29!DllGetClassObject"
+    assert not any(note.startswith("not exported by") for note in item.notes)

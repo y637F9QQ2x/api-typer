@@ -38,6 +38,7 @@ output.
 from __future__ import annotations
 
 import dataclasses
+from bisect import bisect_left
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -57,6 +58,7 @@ from .models import (
     FIELD,
     LOAD,
     LOCAL,
+    MAX_FIELD_OFFSET,
     MAX_VALUE_DEPTH,
     MAX_VIA,
     NOTE_SHARED_DEST,
@@ -392,6 +394,10 @@ class _Context:
         self.reaching_cache: Dict[tuple, Optional[Dict[int, FrozenSet[int]]]] = {}
         self.reaching_cached_blocks = 0
         self.text_cache: Dict[Tuple[int, str], _Text] = {}
+        # the engine's cancellation poll (set by resolve(); the phases call it every CANCEL_POLL_CALLS items)
+        self.poll: Optional[Callable[[], None]] = None
+        # (id(writes), function) -> (writes, len(writes), per-list facts computed once; see _write_info)
+        self.write_info: Dict[Tuple[int, Optional[int]], tuple] = {}
         # carried from one iteration to the next
         self.call_apis: Dict[int, _Api] = {}
         self.symbol_apis: Dict[int, _Api] = {}
@@ -410,6 +416,14 @@ class _Context:
         self.module_loads: Dict[int, Optional[str]] = {}
         # this pass stopped at EngineLimits.max_resolved with resolver calls or table names left
         self.resolution_limit_hit = False
+        # table base -> warning, for name tables with names left beyond MAX_TABLE_ELEMENTS in this pass
+        self.table_limit_notes: Dict[int, str] = {}
+        self.write_info = {}
+
+    def tick(self, index: int) -> None:
+        """Poll for cancellation every :data:`CANCEL_POLL_CALLS` items of a phase."""
+        if self.poll is not None and not index % CANCEL_POLL_CALLS:
+            self.poll()
 
     def remember_reaching(self, key: tuple, out: Optional[Dict[int, FrozenSet[int]]], blocks: int) -> None:
         """Cache a reaching-definitions answer (bounded by :data:`MAX_REACHING_CACHE_BLOCKS`)."""
@@ -575,6 +589,7 @@ class ResolutionEngine:
             if cancelled is not None and cancelled():
                 raise AnalysisCancelled("resolution cancelled")
 
+        ctx.poll = poll if cancelled is not None else None
         for iterations in range(1, self._limits.max_iterations + 1):
             poll()
             ctx.reset()
@@ -597,6 +612,7 @@ class ResolutionEngine:
         if ctx.resolution_limit_hit:
             warnings.append(f"more than {self._limits.max_resolved} resolutions; the remaining resolver calls and "
                             f"table elements were not resolved")
+        warnings.extend(note for _base, note in sorted(ctx.table_limit_notes.items()))
         return ResolutionResult(
             resolved=tuple(resolved),
             wrappers=tuple(wrapper for _addr, wrapper in sorted(ctx.wrappers.items())),
@@ -706,15 +722,19 @@ class ResolutionEngine:
             return []
         block, order, addr = getattr(at, "block", None), getattr(at, "order", None), getattr(at, "addr", 0)
         cfg = ctx.cfg(function)
-        usable = cfg is not None and block in cfg.blocks and order is not None and \
-            all(write.block in cfg.blocks and write.order is not None for write in writes)  # type: ignore[union-attr]
+        key, in_cfg, by_block, addrs = self._write_info(ctx, function, writes, cfg)
+        usable = cfg is not None and block in cfg.blocks and order is not None and in_cfg
         if not usable:
+            if addrs is not None:  # sorted by address: the last write before ``addr`` by bisection
+                position = bisect_left(addrs, addr)
+                return [writes[position - 1]] if position else []
             return self._last_before(writes, addr)
         assert cfg is not None
-        same = [write for write in writes if write.block == block and write.order < order]  # type: ignore[operator]
-        if same:
-            return [max(same, key=lambda write: write.order)]  # type: ignore[arg-type, return-value]
-        key = (function, tuple((write.addr, write.block, write.order) for write in writes))
+        same = by_block.get(block)
+        if same is not None:
+            position = bisect_left(same[0], order)
+            if position:  # the latest write of the block before ``at`` (the first one listed on a tie)
+                return [same[1][position - 1]]
         if key in ctx.reaching_cache:
             out = ctx.reaching_cache[key]
         else:
@@ -725,6 +745,38 @@ class ResolutionEngine:
         preds = cfg.preds[block]  # type: ignore[index]
         incoming = frozenset().union(*(out[pred] for pred in preds)) if preds else frozenset()
         return [write for index, write in enumerate(writes) if index in incoming]
+
+    @staticmethod
+    def _write_info(ctx: _Context, function: Optional[int], writes: Sequence[_Write], cfg: Optional[_Cfg]) \
+            -> Tuple[tuple, bool, Dict[int, Tuple[List[int], List[_Write]]], Optional[List[int]]]:
+        """Facts about one list of writes that every :meth:`_reaching` query on it needs, computed once.
+
+        Returns the reaching-definitions cache key, whether every write lies in ``cfg``, the writes of each block
+        by order (the first write listed for an order, as ``max`` picks it) and the addresses when the list is
+        sorted by address (else ``None``).  The entry holds the list itself, so its ``id`` is not reused, and its
+        length, so that an append is noticed; the phases that sort lists in place clear ``ctx.write_info``.
+        """
+        memo = (id(writes), function)
+        entry = ctx.write_info.get(memo)
+        if entry is not None and entry[0] is writes and entry[1] == len(writes):
+            return entry[2]
+        key = (function, tuple((write.addr, write.block, write.order) for write in writes))
+        in_cfg = cfg is not None and \
+            all(write.block in cfg.blocks and write.order is not None for write in writes)
+        by_block: Dict[int, Tuple[List[int], List[_Write]]] = {}
+        if in_cfg:
+            firsts: Dict[int, Dict[int, _Write]] = {}
+            for write in writes:
+                firsts.setdefault(write.block, {}).setdefault(write.order, write)  # type: ignore[arg-type]
+            for block, items in firsts.items():
+                orders = sorted(items)
+                by_block[block] = (orders, [items[item] for item in orders])
+        addrs: Optional[List[int]] = [write.addr for write in writes]
+        if any(addrs[index] > addrs[index + 1] for index in range(len(addrs) - 1)):  # type: ignore[index]
+            addrs = None
+        info = (key, in_cfg, by_block, addrs)
+        ctx.write_info[memo] = (writes, len(writes), info)
+        return info
 
     @staticmethod
     def _last_before(writes: Sequence[_Write], addr: int) -> List[_Write]:
@@ -886,6 +938,8 @@ class ResolutionEngine:
                 return Dest.global_(address) if address else Dest.none()
             if base.kind == ADDR_OF:
                 offset = base.offset + dest.offset
+                if not -MAX_FIELD_OFFSET <= offset < MAX_FIELD_OFFSET:
+                    return Dest.none()  # two valid offsets that add up past the representable range
                 if offset == 0:
                     return Dest.local(base.data)  # type: ignore[arg-type]
                 return Dest.field(Value.addr_of(base.data), offset)  # type: ignore[arg-type]
@@ -1118,7 +1172,8 @@ class ResolutionEngine:
 
     def _scan_string_inits(self, ctx: _Context, roles: Mapping[int, _Role]) -> None:
         ctx.string_inits = {}
-        for call in ctx.calls:
+        for position, call in enumerate(ctx.calls):
+            ctx.tick(position)
             role = roles.get(call.addr)
             if role is None or role.kind != ROLE_STRING_INIT or role.spec is None:
                 continue
@@ -1136,6 +1191,7 @@ class ResolutionEngine:
                 _Write(call.addr, call.block, call.order, _Init(text, source, spec.encoding)))
         for writes in ctx.string_inits.values():
             writes.sort(key=lambda write: write.addr)
+        ctx.write_info.clear()  # the lists were reordered in place
 
     # ------------------------------------------------------------------ modules
 
@@ -1234,7 +1290,8 @@ class ResolutionEngine:
         ctx.slot_modules = {}
         ctx.local_modules = {}
         ctx.module_loads = {}
-        for call in ctx.calls:
+        for position, call in enumerate(ctx.calls):
+            ctx.tick(position)
             role = roles.get(call.addr)
             if role is None or role.kind != ROLE_LOAD:
                 continue
@@ -1246,13 +1303,17 @@ class ResolutionEngine:
             self._record_module(ctx, inputs.dest, call.function, call, module)
             if inputs.local_dest is not None:
                 self._record_module(ctx, inputs.local_dest, call.function, call, module)
+        position = 0
         for facts in ctx.facts.values():
             for copy in facts.copies:
+                ctx.tick(position)
+                position += 1
                 module = self._eval_module_handle(copy.source, facts.start, copy, ctx)
                 if module.status != _UNKNOWN:
                     self._record_module(ctx, copy.dest, facts.start, copy, module)
         for writes in ctx.local_modules.values():
             writes.sort(key=lambda write: write.addr)
+        ctx.write_info.clear()  # the lists were reordered in place
 
     # ------------------------------------------------------------------ wrappers
 
@@ -1432,7 +1493,7 @@ class ResolutionEngine:
 
     def _detect_wrappers(self, ctx: _Context) -> None:
         for depth in range(1, self._limits.max_wrapper_depth + 1):
-            roles = self._classify_all(ctx)
+            roles = self._classify_all(ctx, ctx.poll)
             self._scan_string_inits(ctx, roles)
             self._scan_loaders(ctx, roles)
             counts: Dict[Tuple[str, int], int] = {}
@@ -1442,7 +1503,8 @@ class ResolutionEngine:
                     key = (role.kind, call.function)
                     counts[key] = counts.get(key, 0) + 1
             candidates: Dict[int, List[WrapperFunc]] = {}
-            for call in ctx.calls:
+            for position, call in enumerate(ctx.calls):
+                ctx.tick(position)
                 function = call.function
                 if function is None or function in ctx.wrappers:
                     continue
@@ -1649,9 +1711,12 @@ class ResolutionEngine:
                                    extra_factor=TABLE_FACTOR, extra_notes=(note,), index=index)
             outcomes.append(outcome)
         else:
-            if limit < MAX_TABLE_ELEMENTS and \
-                    self._table_name(base, stride, limit, inputs, ctx) is not None:  # type: ignore[arg-type]
-                ctx.resolution_limit_hit = True  # stopped by the budget with names left
+            if self._table_name(base, stride, limit, inputs, ctx) is not None:  # type: ignore[arg-type]
+                if limit < MAX_TABLE_ELEMENTS:
+                    ctx.resolution_limit_hit = True  # stopped by the budget with names left
+                else:  # stopped by the per-table cap with names left
+                    ctx.table_limit_notes[base] = (  # type: ignore[index]
+                        f"name table at {base:#x}: at least {limit + 1} names, only the first {limit} resolved")
         resolved = [item for item in outcomes if isinstance(item, ResolvedAPI)]
         if not resolved:
             return [Unresolved(call.addr, label, f"the name table at {base:#x} read in a loop holds no plausible "
@@ -1678,7 +1743,8 @@ class ResolutionEngine:
         returned: Dict[int, str] = {}
         extra_locals: List[Tuple[ResolvedAPI, Dest, ResolutionCall]] = []
         inner_sites = {wrapper.call_site for wrapper in ctx.wrappers.values() if wrapper.api is None}
-        for call in ctx.calls:
+        for position, call in enumerate(ctx.calls):
+            ctx.tick(position)
             role = roles.get(call.addr)
             if role is None:
                 continue

@@ -298,13 +298,24 @@ def _check_texts(items: Iterable[Any], what: str) -> List[str]:
     if isinstance(items, (str, bytes)):
         raise TypeError(f"{what} must be a sequence of strings")
     texts: List[str] = []
+    shortened = 0
     for item in items:
         if not isinstance(item, str):
             raise TypeError(f"{what} entries must be strings")
         text = item[:MAX_META_TEXT]
+        if len(item) > MAX_META_TEXT:
+            shortened += 1
         if text and text not in texts:
             texts.append(text)
-    return texts[:MAX_NOTICES]
+    # nothing is dropped or shortened without saying so (the notes take slots of their own)
+    extra = [f"{shortened} {what} entries were longer than {MAX_META_TEXT} characters and were shortened"] \
+        if shortened else []
+    if len(texts) + len(extra) > MAX_NOTICES:
+        keep = MAX_NOTICES - len(extra) - 1
+        extra.append(f"at least {len(texts) - keep} further {what} entries were dropped "
+                     f"(at most {MAX_NOTICES} are kept)")
+        texts = texts[:keep]
+    return texts + [text for text in extra if text not in texts]
 
 
 def _scope(value: Any) -> Optional[int]:
@@ -775,8 +786,11 @@ def merge_documents(old: ResultDocument, new: ResultDocument, *, functions: Opti
     ``old`` that belongs to one of them is replaced by ``new``'s entries;
     without, entries are replaced by call site (an imported file).  Wrappers
     and stubs are merged by address, aliases by base (``new`` wins), the
-    other sections are united (notices and guidance without repeats).  The
-    result's metadata is ``meta`` (default: ``old``'s updated with ``new``'s).
+    other sections are united (notices and guidance without repeats; ``new``'s
+    notices come first, so the cap drops the oldest).  With ``functions``,
+    ``old``'s wrappers, stubs and skipped entries of those functions are
+    dropped as well (the run rescanned them).  The result's metadata is
+    ``meta`` (default: ``old``'s updated with ``new``'s).
     """
     if functions is not None:
         scope = set(functions)
@@ -797,15 +811,17 @@ def merge_documents(old: ResultDocument, new: ResultDocument, *, functions: Opti
     kept_sites = {item.key for item in resolved}
     outcomes = {key: status for key, status in old.outcomes.items() if key in kept_sites}
     outcomes.update(new.outcomes)
-    wrappers = {item.addr: item for item in old.wrappers}
+    # a function-scoped run rescanned the functions in scope: what it no longer finds there is gone
+    rescanned = scope if functions is not None else set()
+    wrappers = {item.addr: item for item in old.wrappers if item.addr not in rescanned}
     wrappers.update({item.addr: item for item in new.wrappers})
-    stubs = {item.addr: item for item in old.stubs}
+    stubs = {item.addr: item for item in old.stubs if item.addr not in rescanned}
     stubs.update({item.addr: item for item in new.stubs})
     targets = [item for item in old.call_targets if not replaced(item.function, item.call_site)] + \
         list(new.call_targets)
     names = dict(old.function_names)
     names.update(new.function_names)
-    skipped = {item[0]: item for item in old.skipped}
+    skipped = {item[0]: item for item in old.skipped if item[0] not in rescanned}
     skipped.update({item[0]: item for item in new.skipped})
     candidates = {item[0]: item for item in old.candidates}
     candidates.update({item[0]: item for item in new.candidates})
@@ -819,7 +835,7 @@ def merge_documents(old: ResultDocument, new: ResultDocument, *, functions: Opti
                           call_targets=tuple(sorted(targets, key=lambda item: item.call_site)),
                           skipped=tuple(item for _a, item in sorted(skipped.items())),
                           candidates=tuple(item for _a, item in sorted(candidates.items())),
-                          notices=_check_texts(old.notices + new.notices, "notices"),
+                          notices=_check_texts(new.notices + old.notices, "notices"),  # the newest run first
                           guidance=_check_texts(old.guidance + new.guidance, "guidance"),
                           aliases=tuple(aliases.values()))
 
