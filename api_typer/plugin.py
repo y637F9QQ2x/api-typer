@@ -57,6 +57,8 @@ MAX_ORDINAL_FILE_BYTES = 16 * 1024 * 1024
 MAX_LABEL = 256
 #: Longest function name shown in a title or a scope (longer names are shortened).
 MAX_SHOWN_NAME = 200
+#: Longest list of hash library names kept in the stored results (a shortened list says so).
+MAX_HASH_LIBRARY_TEXT = 3000
 
 _REGISTERED = False
 _NOT_PROJECT_OR_RESOURCE = ["SettingsProjectScope", "SettingsResourceScope"]
@@ -563,6 +565,24 @@ def _hash_line(meta: Mapping[str, Any]) -> Optional[str]:
             f"{': ' + names if names else ''} (Settings > API Typer > Hash libraries adds others)")
 
 
+def _shortened_list(names: Sequence[str], limit: int) -> str:
+    """``names`` joined with commas, at most ``limit`` characters; a shortened list ends with a marker that
+    says how many names it leaves out."""
+    text = ", ".join(names)
+    if len(text) <= limit:
+        return text
+    kept: List[str] = []
+    length = 0
+    for name in names:
+        marker = f", ... ({len(names) - len(kept)} more not listed)"
+        addition = len(name) + (2 if kept else 0)
+        if length + addition + len(marker) > limit:
+            break
+        kept.append(name)
+        length += addition
+    return ", ".join(kept) + f"{', ' if kept else ''}... ({len(names) - len(kept)} more not listed)"
+
+
 def _table_setting(meta: Mapping[str, Any], key: str, low: int, high: int, default: int) -> int:
     value = meta.get(key)
     if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high:
@@ -623,14 +643,9 @@ class ResolveTask(bn.BackgroundTaskThread):
         finally:
             _release(self)
 
-    def _wait_for_analysis(self) -> None:
-        state = getattr(getattr(getattr(self.bv, "analysis_progress", None), "state", None), "name", "IdleState")
-        if state in ("IdleState", "HoldState"):
-            return
-        waiter = getattr(self.bv, "update_analysis_and_wait", None)
-        if callable(waiter):
-            self.progress = f"{MENU}: waiting for Binary Ninja's analysis to finish"
-            waiter()
+    def _wait_for_analysis(self) -> bool:
+        """Wait (cancellably) for Binary Ninja's analysis; ``False`` when the user cancelled meanwhile."""
+        return adapter.wait_for_analysis(self.bv, progress=self._report_progress, cancelled=self._is_cancelled)
 
     def _meta(self, analysis: adapter.Analysis, summary: adapter.ApplySummary) -> Dict[str, Any]:
         meta: Dict[str, Any] = {"tool": "api-typer", "version": __version__, "scope": self.scope,
@@ -640,7 +655,7 @@ class ResolveTask(bn.BackgroundTaskThread):
                                 "table_max_gap": self.options.table_max_gap}
         if analysis.hash_libraries:
             meta["hash_library_count"] = len(analysis.hash_libraries)
-            meta["hash_libraries"] = ", ".join(analysis.hash_libraries)[:3000]
+            meta["hash_libraries"] = _shortened_list(analysis.hash_libraries, MAX_HASH_LIBRARY_TEXT)
         meta.update(adapter.view_identity(self.bv))
         return meta
 
@@ -665,7 +680,9 @@ class ResolveTask(bn.BackgroundTaskThread):
 
     def _run(self) -> None:
         options = self.options = self.options.with_files()
-        self._wait_for_analysis()
+        if not self._wait_for_analysis():
+            adapter.log("warn", "cancelled while waiting for Binary Ninja's analysis; nothing was annotated")
+            return
         analysis = adapter.analyze(self.bv, functions=self.functions, options=options.analysis_options,
                                    progress=self._report_progress, cancelled=self._is_cancelled)
         self.analysis = analysis
@@ -673,10 +690,15 @@ class ResolveTask(bn.BackgroundTaskThread):
             adapter.log("warn", "cancelled; nothing was annotated")
             return
         result = analysis.result
-        self.progress = f"{MENU}: annotating {len(result.resolved)} resolutions"
+        annotating = f"{MENU}: annotating {len(result.resolved)} resolutions"
+        self.progress = annotating
         self.summary = adapter.apply_results(self.bv, result, analysis.tables, options.apply_options,
-                                             analysis.registry)
+                                             analysis.registry,
+                                             progress=lambda text: setattr(self, "progress", f"{annotating} ({text})"),
+                                             cancelled=self._is_cancelled)
         notices = _run_notices(analysis) + list(options.ordinal_notices)
+        if self.summary.cancel_notice:
+            notices.insert(0, self.summary.cancel_notice)
         guidance = [NO_SEEDS_GUIDANCE] if self.functions is None and analysis.seeds == 0 else []
         meta = self._meta(analysis, self.summary)
         document = adapter.document_from_analysis(analysis, self.summary, meta, notices=notices, guidance=guidance)
@@ -1076,12 +1098,15 @@ class _ImportTask(_CommandTask):
         if checked is None or self._stopped("nothing was applied"):
             return None
         document = checked
-        self.progress = f"{MENU}: annotating {len(document.resolved)} resolutions from {Path(path).name}"
+        annotating = f"{MENU}: annotating {len(document.resolved)} resolutions from {Path(path).name}"
+        self.progress = annotating
         result = adapter.result_from_document(document)
         tables = detect_pointer_table(result.resolved, pointer_size=adapter.pointer_size(bv),
                                       min_entries=options.table_min_entries, max_gap=options.table_max_gap,
                                       min_field_entries=1, aliases=document.alias_map)
-        summary = adapter.apply_results(bv, result, tables, options.apply_options)
+        summary = adapter.apply_results(bv, result, tables, options.apply_options,
+                                        progress=lambda text: setattr(self, "progress", f"{annotating} ({text})"),
+                                        cancelled=self._is_cancelled)
         meta = dict(document.meta)
         meta.update({"tool": "api-typer", "version": __version__, "scope": f"imported from {Path(path).name}",
                      "min_confidence": options.min_confidence, "applied": summary.describe(),
@@ -1090,7 +1115,9 @@ class _ImportTask(_CommandTask):
         meta = _capped_meta(meta)
         imported = ResultDocument(result.resolved, result.wrappers, result.unresolved, meta,
                                   outcomes=summary.outcomes, function_names=document.function_names,
-                                  stubs=result.stubs, call_targets=result.call_targets, notices=document.notices,
+                                  stubs=result.stubs, call_targets=result.call_targets,
+                                  notices=((summary.cancel_notice,) if summary.cancel_notice else ())
+                                  + tuple(document.notices),
                                   guidance=document.guidance, aliases=document.aliases)
         try:
             old = adapter.load_results(bv)
@@ -1107,7 +1134,7 @@ class _ImportTask(_CommandTask):
         if options.show_report:
             kwargs = dict(title=title, tables=tables, context=_context_lines(meta),
                           min_confidence=options.min_confidence, names=_function_names(bv, imported),
-                          outcomes=summary.outcomes, notices=document.notices)
+                          outcomes=summary.outcomes, notices=imported.notices)
             adapter.show_report(bv, title, results_markdown(result, **kwargs), results_plaintext(result, **kwargs))
         else:
             _tell(f"Applied {len(result.resolved)} resolutions from {Path(path).name}: {summary.describe()}.")
@@ -1154,7 +1181,8 @@ class _RemoveTask(_CommandTask):
 
 
 def remove_annotations(bv: Any) -> Optional[_RemoveTask]:
-    """Command: remove the comments, names, types, call types and tags that API Typer added (one undo step)."""
+    """Command: remove the comments, names, types, call types, structure types and tags that API Typer added
+    (one undo step)."""
     if _busy(bv):
         return None
     return _start(_RemoveTask(bv))
@@ -1222,7 +1250,7 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
      "Apply resolutions from a JSON results file (after checking that it was made for this binary)",
      import_results, _has_view),
     ("register", "Remove Annotations...",
-     "Remove the comments, names, types, call types and tags that API Typer added",
+     "Remove the comments, names, types, call types, structure types and tags that API Typer added",
      remove_annotations, _has_view),
 )
 

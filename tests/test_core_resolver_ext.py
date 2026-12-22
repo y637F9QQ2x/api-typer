@@ -1,5 +1,6 @@
 """Resolution engine: control flow, stack objects, fields, table loops, hashes, pseudo-handles, stubs, copies."""
 
+import itertools
 import os
 import random
 import struct
@@ -7,7 +8,7 @@ import time
 
 import pytest
 
-from api_typer.core.hashes import HashSpec, compute_hash, module_hash
+from api_typer.core.hashes import MAX_MATCHES, HashSpec, compute_hash, module_hash
 from api_typer.core.models import (
     NOTE_SHARED_DEST,
     Dest,
@@ -540,6 +541,23 @@ def test_hash_resolver_matches_known_exports(blob):
     assert reasons[0x401030] == "no export of the 3 searched libraries has the hash 0x12345678 (ror13)"
     assert reasons[0x401040] == "the hash is not a constant (arg1)"
     assert reasons[0x401050] == f"the hash {compute_hash(HashSpec('djb2'), 'Ez'):#x} matches several exports: Ez, FY"
+
+
+def test_hash_matches_at_the_lookup_limit_say_at_least(blob):
+    # djb2 is h * 33 + c: "Ez" and "FY" leave the same state, so every sequence of them collides
+    names = ["".join(parts) for parts in itertools.product(("Ez", "FY"), repeat=5)]
+    djb2 = HashSpec("djb2")
+    value = compute_hash(djb2, names[0])
+    assert len(names) > MAX_MATCHES and all(compute_hash(djb2, name) == value for name in names)
+    specs, errors = parse_extra_resolvers(["name=djb, role=hash, hash=1, algo=djb2"])
+    assert not errors
+    eng = engine(blob, extra_specs=specs, export_names={"many.dll": names})
+    (entry,) = eng.resolve([call(0x401050, "djb", Value.const(value))]).unresolved
+    assert entry.reason.startswith(f"the hash {value:#x} matches several exports: ")
+    assert entry.reason.endswith(f", ... (at least {MAX_MATCHES} matches; the lookup stops there)")
+    few = engine(blob, extra_specs=specs, export_names={"few.dll": names[:MAX_MATCHES - 1]})
+    (entry,) = few.resolve([call(0x401050, "djb", Value.const(value))]).unresolved
+    assert "at least" not in entry.reason
 
 
 def test_hash_resolver_with_module_hash_handle_and_metasploit(blob):

@@ -133,6 +133,52 @@ def test_no_dynamic_code_processes_network_or_telemetry(path):
                     assert func.attr != "import_module", f"{_rel(path)}:{node.lineno}"
 
 
+def _aliased_violations(tree: ast.AST) -> list:
+    """Forbidden calls reached through an alias: ``import os as o; o.system()``, ``from os import system as s``,
+    ``import importlib as il; il.import_module()``, ``from builtins import eval as e`` (``(line, text)`` pairs)."""
+    modules = {}  # local name -> module it is bound to
+    functions = {}  # local name -> "module.function" it is bound to
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                modules[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else \
+                    alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for alias in node.names:
+                functions[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                modules.setdefault(alias.asname or alias.name, f"{node.module}.{alias.name}")
+    forbidden = {f"os.{name}" for name in DANGEROUS_OS} | {"importlib.import_module"} | \
+        {f"builtins.{name}" for name in DANGEROUS_CALLS}
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        target = None
+        if isinstance(func, ast.Name) and func.id in functions:
+            target = functions[func.id]
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in modules:
+            target = f"{modules[func.value.id]}.{func.attr}"
+        if target in forbidden:
+            found.append((node.lineno, target))
+    return found
+
+
+def test_the_alias_check_finds_forbidden_calls_through_aliases():
+    source = ("import os as o\nfrom os import system as s\nimport importlib as il\nfrom importlib import "
+              "import_module as im\nfrom builtins import eval as e\nimport os.path\n"
+              "o.system('x')\ns('x')\nil.import_module('x')\nim('x')\ne('1')\nos.unlink('x')\n"
+              "o.path.join('a')\nprint(o.getcwd())\n")
+    assert [target for _line, target in _aliased_violations(ast.parse(source))] == [
+        "os.system", "os.system", "importlib.import_module", "importlib.import_module", "builtins.eval",
+        "os.unlink"]
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
+def test_no_forbidden_calls_through_aliases(path):
+    assert _aliased_violations(_tree(path)) == [], _rel(path)
+
+
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
 def test_core_does_no_file_io(path):
     for node in ast.walk(_tree(path)):

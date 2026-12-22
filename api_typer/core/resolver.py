@@ -44,7 +44,7 @@ from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .errors import AnalysisCancelled, LimitError, ParseError
-from .hashes import HashIndex, HashSpec
+from .hashes import MAX_MATCHES, HashIndex, HashSpec
 from .models import (
     ADDR_OF,
     CALL,
@@ -1565,7 +1565,9 @@ class ResolutionEngine:
                                 f"the hash {number:#x} ({spec.describe()})")
         if len(names) > 1:
             shown = ", ".join(names[:6]) + (", ..." if len(names) > 6 else "")
-            return _Text(reason=f"the hash {number:#x} matches several exports: {shown}")
+            capped = (f" (at least {MAX_MATCHES} matches; the lookup stops there)"
+                      if len(matches) >= MAX_MATCHES else "")
+            return _Text(reason=f"the hash {number:#x} matches several exports: {shown}{capped}")
         owners = sorted({canonical_module(owner) for owner, name in matches})
         return _Text(text=names[0], factor=HASH_FACTOR, notes=tuple(notes),
                      module=owners[0] if len(owners) == 1 else None)

@@ -177,8 +177,15 @@ MAX_WALKER_FUNCTIONS = 20_000
 MAX_WALKER_INSTRUCTIONS = 600
 #: Largest function (in basic blocks) inspected by the custom-resolver search.
 MAX_WALKER_BLOCKS = 64
-#: Time budget of the custom-resolver search (seconds).
+#: Time budget of the custom-resolver search (seconds); a back-stop behind :data:`WALKER_WORK`.
 WALKER_BUDGET = 15.0
+#: MLIL instructions the custom-resolver search examines in all (the deterministic limit: the same binary
+#: gives the same candidates whatever the machine load).
+WALKER_WORK = 1_000_000
+#: Seconds between two looks at Binary Ninja's analysis state while a resolution waits for it.
+ANALYSIS_POLL = 0.25
+#: Items annotated between two progress updates of :func:`apply_results`.
+APPLY_PROGRESS_EVERY = 64
 STRUCT_MODES = ("off", "types", "apply")
 #: Platform type libraries offered by the API picker in addition to the view's own libraries.
 PICKER_LIBRARIES = (
@@ -413,18 +420,90 @@ def compare_identity(meta: Mapping[str, Any], current: Mapping[str, Any]) -> Tup
     return "same", f"The results file was made for this binary ({name}).", 0
 
 
+# --------------------------------------------------------------------------- waiting for analysis
+
+
+#: Analysis states in which there is nothing to wait for.
+_SETTLED_STATES = ("IdleState", "HoldState")
+
+
+def _analysis_state(bv: Any) -> Tuple[str, Optional[int], Optional[int]]:
+    """``(state name, count, total)`` of Binary Ninja's analysis (``IdleState`` when unknown)."""
+    try:
+        progress = getattr(bv, "analysis_progress", None)
+        name = getattr(getattr(progress, "state", None), "name", None)
+        count, total = getattr(progress, "count", None), getattr(progress, "total", None)
+    except Exception:
+        return "IdleState", None, None
+    numbers = [value if isinstance(value, int) and not isinstance(value, bool) else None for value in (count, total)]
+    return (name if isinstance(name, str) and name else "IdleState"), numbers[0], numbers[1]
+
+
+def wait_for_analysis(bv: Any, progress: Optional[Callable[[str], None]] = None,
+                      cancelled: Optional[Callable[[], bool]] = None) -> bool:
+    """Wait until Binary Ninja's analysis of ``bv`` is idle; ``False`` when the user cancelled first.
+
+    The update is started with ``update_analysis`` and its state polled every :data:`ANALYSIS_POLL` seconds
+    (with progress, cancellable).  A view without ``update_analysis`` falls back to the blocking
+    ``update_analysis_and_wait``.
+    """
+    if _analysis_state(bv)[0] in _SETTLED_STATES:
+        return True
+    text = "waiting for Binary Ninja's analysis to finish"
+    if progress is not None:
+        progress(text)
+    starter = getattr(bv, "update_analysis", None)
+    if not callable(starter):
+        waiter = getattr(bv, "update_analysis_and_wait", None)
+        if callable(waiter):
+            waiter()
+        return True
+    starter()
+    while True:
+        if cancelled is not None and cancelled():
+            return False
+        state, count, total = _analysis_state(bv)
+        if state in _SETTLED_STATES:
+            return True
+        if progress is not None:
+            phase = state[:-len("State")] if state.endswith("State") else state
+            step = f", {count} of {total}" if count is not None and total else ""
+            progress(f"{text} ({phase}{step})")
+        time.sleep(ANALYSIS_POLL)
+
+
 # --------------------------------------------------------------------------- finding functions
 
 
-def resolver_seeds(bv: Any, extra: Optional[Mapping[str, ResolverSpec]] = None) -> Dict[int, str]:
-    """Address -> name of every symbol or function that names a known (or user-declared) resolution API."""
-    seeds: Dict[int, str] = {}
+def _cap_notice(notices: Optional[List[str]], text: str) -> None:
+    """Report that a limit dropped data: logged at warn level and added to ``notices`` (once)."""
+    if notices is not None:
+        if text in notices:
+            return
+        notices.append(text)
+    log("warn", text)
+
+
+def _capped_symbols(bv: Any, notices: Optional[List[str]], purpose: str) -> List[Any]:
+    """The view's symbols, at most :data:`MAX_SYMBOLS` (a note says so when there are more)."""
     try:
         symbols = bv.get_symbols()
     except Exception as exc:
         log("warn", f"cannot list symbols: {exc}")
-        symbols = []
-    for symbol in itertools.islice(symbols or (), MAX_SYMBOLS):
+        return []
+    listed = list(itertools.islice(symbols or (), MAX_SYMBOLS + 1))
+    if len(listed) > MAX_SYMBOLS:
+        del listed[MAX_SYMBOLS:]
+        _cap_notice(notices, f"the view has more than {MAX_SYMBOLS} symbols; only the first {MAX_SYMBOLS} were "
+                             f"checked for {purpose}")
+    return listed
+
+
+def resolver_seeds(bv: Any, extra: Optional[Mapping[str, ResolverSpec]] = None,
+                   notices: Optional[List[str]] = None) -> Dict[int, str]:
+    """Address -> name of every symbol or function that names a known (or user-declared) resolution API."""
+    seeds: Dict[int, str] = {}
+    for symbol in _capped_symbols(bv, notices, "resolution APIs"):
         name = _symbol_text(symbol)
         address = getattr(symbol, "address", None)
         if name and isinstance(address, int) and lookup_spec(name, extra) is not None:
@@ -444,8 +523,12 @@ def resolver_seeds(bv: Any, extra: Optional[Mapping[str, ResolverSpec]] = None) 
     return seeds
 
 
-def functions_referencing(bv: Any, addresses: Iterable[int]) -> Dict[int, Any]:
-    """Start address -> function for every function with a code reference to one of ``addresses``."""
+def functions_referencing(bv: Any, addresses: Iterable[int], notices: Optional[List[str]] = None) -> Dict[int, Any]:
+    """Start address -> function for every function with a code reference to one of ``addresses``.
+
+    At most :data:`MAX_REFS_PER_ADDRESS` references are read per address; reaching that many is noted in
+    ``notices`` (there may be more).
+    """
     found: Dict[int, Any] = {}
     for address in sorted(set(addresses)):
         try:
@@ -454,6 +537,9 @@ def functions_referencing(bv: Any, addresses: Iterable[int]) -> Dict[int, Any]:
         except Exception as exc:
             log("debug", f"no code references for {address:#x}: {exc}")
             continue
+        if len(refs) >= MAX_REFS_PER_ADDRESS:
+            _cap_notice(notices, f"at least {MAX_REFS_PER_ADDRESS} code references to {address:#x}; only the first "
+                                 f"{MAX_REFS_PER_ADDRESS} were followed")
         for ref in refs:
             func = getattr(ref, "function", None)
             start = getattr(func, "start", None)
@@ -870,6 +956,8 @@ class _FunctionScanner:
         self._def_layouts: Dict[int, _DefLayout] = {}
         self._copy_visits = 0
         self._copy_limit_logged = False
+        #: The function has more than :data:`MAX_INSTRUCTIONS` MLIL instructions (the rest were not scanned).
+        self.instructions_capped = False
 
     def _stopping(self) -> bool:
         """Whether the task was cancelled (asked until it says so; the scan then stops early)."""
@@ -882,11 +970,16 @@ class _FunctionScanner:
     def instructions(self) -> List[Any]:
         if self._instructions is None:
             try:
-                self._instructions = list(itertools.islice(self.mlil.instructions, MAX_INSTRUCTIONS)) \
+                self._instructions = list(itertools.islice(self.mlil.instructions, MAX_INSTRUCTIONS + 1)) \
                     if self.mlil is not None else []
             except Exception as exc:
                 log("warn", f"stopped scanning {self.start:#x}: {exc}")
                 self._instructions = []
+            if len(self._instructions) > MAX_INSTRUCTIONS:
+                del self._instructions[MAX_INSTRUCTIONS:]
+                self.instructions_capped = True
+                log("warn", f"{self.start:#x} has more than {MAX_INSTRUCTIONS} MLIL instructions; only the first "
+                            f"{MAX_INSTRUCTIONS} were scanned")
         return self._instructions
 
     @property
@@ -1622,7 +1715,11 @@ def scan_function(bv: Any, func: Any, registry: Optional[VariableRegistry] = Non
 # --------------------------------------------------------------------------- type libraries
 
 
-def _type_libraries(bv: Any) -> List[Any]:
+def _library_cap_text(purpose: str) -> str:
+    return f"more than {MAX_TYPE_LIBRARIES} type libraries; only the first {MAX_TYPE_LIBRARIES} were used for {purpose}"
+
+
+def _type_libraries(bv: Any, notices: Optional[List[str]] = None) -> List[Any]:
     libraries: List[Any] = []
     seen = set()
     sources = [getattr(bv, "type_libraries", None), getattr(getattr(bv, "platform", None), "type_libraries", None)]
@@ -1634,10 +1731,11 @@ def _type_libraries(bv: Any) -> List[Any]:
         for library in items:
             name = getattr(library, "name", None)
             if isinstance(name, str) and name not in seen:
+                if len(libraries) >= MAX_TYPE_LIBRARIES:
+                    _cap_notice(notices, _library_cap_text("prototypes and ordinal tables"))
+                    return libraries
                 seen.add(name)
                 libraries.append(library)
-            if len(libraries) >= MAX_TYPE_LIBRARIES:
-                return libraries
     return libraries
 
 
@@ -1648,7 +1746,8 @@ def _query_metadata(library: Any, key: str) -> Any:
         return None
 
 
-def ordinal_tables(bv: Any, problems: Optional[List[str]] = None) -> Dict[str, Dict[int, str]]:
+def ordinal_tables(bv: Any, problems: Optional[List[str]] = None,
+                   notices: Optional[List[str]] = None) -> Dict[str, Dict[int, str]]:
     """Module -> {ordinal: name} from the ``ordinals`` metadata of the view's type libraries.
 
     The metadata is either the table itself or the name of another metadata
@@ -1656,7 +1755,7 @@ def ordinal_tables(bv: Any, problems: Optional[List[str]] = None) -> Dict[str, D
     skip are logged at warn level and described in ``problems`` when given.
     """
     tables: Dict[str, Dict[int, str]] = {}
-    for library in _type_libraries(bv):
+    for library in _type_libraries(bv, notices):
         module = canonical_module(getattr(library, "name", "") or "")
         if not module or module in tables:
             continue
@@ -1681,14 +1780,10 @@ def ordinal_tables(bv: Any, problems: Optional[List[str]] = None) -> Dict[str, D
     return tables
 
 
-def own_exports(bv: Any) -> Dict[int, str]:
+def own_exports(bv: Any, notices: Optional[List[str]] = None) -> Dict[int, str]:
     """Ordinal -> name of the analysed binary's own exports (for ordinals resolved in the main module)."""
     found: Dict[int, str] = {}
-    try:
-        symbols = bv.get_symbols()
-    except Exception:
-        return found
-    for symbol in itertools.islice(symbols or (), MAX_SYMBOLS):
+    for symbol in _capped_symbols(bv, notices, "exports"):
         ordinal = getattr(symbol, "ordinal", 0)
         binding = getattr(getattr(symbol, "binding", None), "name", "")
         if isinstance(ordinal, int) and 0 < ordinal <= 0xFFFF and binding in ("GlobalBinding", "WeakBinding") \
@@ -1703,13 +1798,15 @@ def own_exports(bv: Any) -> Dict[int, str]:
 ALL_LIBRARIES = "*"
 
 
-def hash_libraries(bv: Any, extra: Sequence[str] = ()) -> List[Any]:
+def hash_libraries(bv: Any, extra: Sequence[str] = (), notices: Optional[List[str]] = None) -> List[Any]:
     """The type libraries whose export names API hashes are matched against.
 
     These are the view's own libraries, the platform's libraries named in :data:`PICKER_LIBRARIES`, and the
-    platform's libraries named in ``extra`` (the *Hash libraries* setting; ``*`` adds all of them).
+    platform's libraries named in ``extra`` (the *Hash libraries* setting; ``*`` adds all of them).  At most
+    :data:`MAX_TYPE_LIBRARIES` are used; ``notices`` says so when more were selected.
     """
-    libraries = _picker_libraries(bv)
+    purpose = "matching API hashes"
+    libraries = _picker_libraries(bv, notices, purpose)
     wanted = [str(name).strip() for name in extra if str(name).strip()]
     if not wanted:
         return libraries
@@ -1718,9 +1815,13 @@ def hash_libraries(bv: Any, extra: Sequence[str] = ()) -> List[Any]:
     found: List[Any] = []
     if ALL_LIBRARIES in wanted:
         try:
-            found = list(itertools.islice(getattr(platform, "type_libraries", None) or [], MAX_TYPE_LIBRARIES))
+            found = list(itertools.islice(getattr(platform, "type_libraries", None) or [], MAX_TYPE_LIBRARIES + 1))
         except Exception:
             found = []
+        if len(found) > MAX_TYPE_LIBRARIES:
+            del found[MAX_TYPE_LIBRARIES:]
+            _cap_notice(notices, f"the platform has more than {MAX_TYPE_LIBRARIES} type libraries; '*' in Hash "
+                                 f"libraries selected only the first {MAX_TYPE_LIBRARIES}")
     finder = getattr(platform, "get_type_libraries_by_name", None)
     if callable(finder):
         for name in wanted:
@@ -1739,30 +1840,37 @@ def hash_libraries(bv: Any, extra: Sequence[str] = ()) -> List[Any]:
             found += matches
     for library in found:
         name = getattr(library, "name", None)
-        if isinstance(name, str) and name not in seen and len(libraries) < MAX_TYPE_LIBRARIES:
+        if isinstance(name, str) and name not in seen:
+            if len(libraries) >= MAX_TYPE_LIBRARIES:
+                _cap_notice(notices, _library_cap_text(purpose))
+                break
             seen.add(name)
             libraries.append(library)
     return libraries
 
 
-def export_names(bv: Any, extra: Sequence[str] = ()) -> Dict[str, List[str]]:
+def export_names(bv: Any, extra: Sequence[str] = (), notices: Optional[List[str]] = None) -> Dict[str, List[str]]:
     """Module file name -> export names from the type libraries of :func:`hash_libraries` (matched against
-    API hashes)."""
+    API hashes).  The limits that drop names are noted in ``notices``."""
     names: Dict[str, List[str]] = {}
     total = 0
-    for library in hash_libraries(bv, extra):
+    for library in hash_libraries(bv, extra, notices):
         module = str(getattr(library, "name", "") or "")
         if not module:
             continue
         try:
             objects = [str(name) for name in itertools.islice(getattr(library, "named_objects", None) or {},
-                                                              MAX_CANDIDATES)]
+                                                              MAX_CANDIDATES + 1)]
         except Exception:
             continue
+        if len(objects) > MAX_CANDIDATES:
+            del objects[MAX_CANDIDATES:]
+            _cap_notice(notices, f"hash libraries: {module} has more than {MAX_CANDIDATES} named objects; only the "
+                                 f"first {MAX_CANDIDATES} were matched against API hashes")
         total += len(objects)
         if total > MAX_EXPORT_NAMES:
-            log("warn", f"hash libraries: more than {MAX_EXPORT_NAMES} export names; {module} and the libraries "
-                        f"after it are not searched")
+            _cap_notice(notices, f"hash libraries: more than {MAX_EXPORT_NAMES} export names; {module} and the "
+                                 f"libraries after it are not searched")
             break
         names[module] = objects
     return names
@@ -2082,19 +2190,26 @@ def _walker_reason(func: Any) -> Optional[str]:
     ``Flink`` links in a loop; plain reads of fields at the same offsets do not count.  Resolvers are small;
     bigger functions are skipped, and IL that Binary Ninja has not generated yet is only generated for them.
     """
+    return _walker_check(func)[0]
+
+
+def _walker_check(func: Any) -> Tuple[Optional[str], int]:
+    """``(reason, instructions examined)``: :func:`_walker_reason` with the work it took (for the search's
+    deterministic budget)."""
     try:
         blocks = len(func.basic_blocks)
     except Exception:
         blocks = 0
     if blocks > MAX_WALKER_BLOCKS:
-        return None
+        return None, 0
     mlil = getattr(func, "mlil_if_available", None)
     if mlil is None:
         try:
             mlil = func.mlil
         except Exception:
-            return None
+            return None, 0
     offsets: Set[int] = set()
+    instructions: List[Any] = []
     try:
         instructions = list(itertools.islice(mlil.instructions, MAX_WALKER_INSTRUCTIONS))
         for instr in instructions:
@@ -2109,17 +2224,19 @@ def _walker_reason(func: Any) -> Optional[str]:
                         if _op(side) in ("MLIL_CONST", "MLIL_CONST_PTR"):
                             offsets.add(int(side.constant))
     except Exception:
-        return None
+        return None, len(instructions)
+    work = len(instructions)
     pe_header = 0x3C in offsets
     export_directory = bool(offsets & {0x78, 0x88})
     export_fields = len(offsets & {0x18, 0x1C, 0x20, 0x24}) >= 2
     if pe_header and export_directory and export_fields:
-        return "reads e_lfanew (+0x3C), the export directory (+0x78/+0x88) and its name/ordinal/function arrays"
+        return ("reads e_lfanew (+0x3C), the export directory (+0x78/+0x88) and its name/ordinal/function arrays",
+                work)
     size = getattr(getattr(func, "arch", None), "address_size", None)
     try:
-        return _LoaderWalk(instructions, size if isinstance(size, int) else None).verdict(_has_loop(mlil))
+        return _LoaderWalk(instructions, size if isinstance(size, int) else None).verdict(_has_loop(mlil)), work
     except Exception:
-        return None
+        return None, work
 
 
 def detect_custom_resolvers(bv: Any, exclude: Iterable[int] = (), limit: int = MAX_WALKER_FUNCTIONS,
@@ -2127,7 +2244,9 @@ def detect_custom_resolvers(bv: Any, exclude: Iterable[int] = (), limit: int = M
                             notices: Optional[List[str]] = None) -> List[Tuple[int, str, str]]:
     """``(address, name, reason)`` of functions that look like hand-written resolvers (see :func:`_walker_reason`).
 
-    The search stops after :data:`WALKER_BUDGET` seconds; a note is added to ``notices`` when it does.
+    The search stops once it has examined :data:`WALKER_WORK` MLIL instructions (the same binary always gives
+    the same candidates), or after :data:`WALKER_BUDGET` seconds as a back-stop; a note is added to ``notices``
+    when it stops early.
     """
     skip = set(exclude)
     found: List[Tuple[int, str, str]] = []
@@ -2136,8 +2255,15 @@ def detect_custom_resolvers(bv: Any, exclude: Iterable[int] = (), limit: int = M
     except Exception:
         return found
     deadline = time.monotonic() + WALKER_BUDGET
+    work = 0
     for checked, func in enumerate(functions):
         if cancelled is not None and cancelled():
+            break
+        if work >= WALKER_WORK:
+            if notices is not None:
+                notices.append(f"the search for hand-written resolvers stopped after examining {work} MLIL "
+                               f"instructions (its work limit is {WALKER_WORK}; {checked} of {len(functions)} "
+                               f"functions checked)")
             break
         if time.monotonic() > deadline:
             if notices is not None:
@@ -2147,7 +2273,8 @@ def detect_custom_resolvers(bv: Any, exclude: Iterable[int] = (), limit: int = M
         start = getattr(func, "start", None)
         if not isinstance(start, int) or start in skip:
             continue
-        reason = _walker_reason(func)
+        reason, spent = _walker_check(func)
+        work += spent
         if reason:
             found.append((start, str(getattr(func, "name", "") or f"sub_{start:x}"), reason))
     return found
@@ -2225,8 +2352,8 @@ def _skip_reason(func: Any, scanner: _FunctionScanner) -> Optional[str]:
 
 
 def _engine(bv: Any, options: AnalysisOptions, size: int, names: Optional[Dict[str, List[str]]] = None,
-            cancelled: Optional[Callable[[], bool]] = None) -> ResolutionEngine:
-    tables = ordinal_tables(bv)
+            cancelled: Optional[Callable[[], bool]] = None, notices: Optional[List[str]] = None) -> ResolutionEngine:
+    tables = ordinal_tables(bv, notices=notices)
     for module, table in options.user_ordinals.items():
         merged = dict(tables.get(module, {}))
         merged.update(table)
@@ -2234,7 +2361,7 @@ def _engine(bv: Any, options: AnalysisOptions, size: int, names: Optional[Dict[s
     return ResolutionEngine(ViewMemory(bv), pointer_size=size, big_endian=big_endian(bv), ordinal_tables=tables,
                             extra_specs=options.extra_specs,
                             limits=EngineLimits(max_wrapper_depth=options.max_wrapper_depth),
-                            platform=platform_family(bv), export_names=names, own_exports=own_exports(bv),
+                            platform=platform_family(bv), export_names=names, own_exports=own_exports(bv, notices),
                             cancelled=cancelled)
 
 
@@ -2253,9 +2380,10 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
     """
     options = options or AnalysisOptions()
     size = pointer_size(bv)
+    notices: List[str] = []  # limits that dropped data (the analysis' notices start with them)
     hashing = any(spec.hashing is not None for spec in options.extra_specs.values())
-    names = export_names(bv, options.hash_libraries) if hashing else None
-    engine = _engine(bv, options, size, names, cancelled)
+    names = export_names(bv, options.hash_libraries, notices) if hashing else None
+    engine = _engine(bv, options, size, names, cancelled, notices)
     address_names = {spec.address: spec.name for spec in options.extra_specs.values() if spec.address is not None}
     registry = VariableRegistry()
     calls: List[ResolutionCall] = []
@@ -2264,14 +2392,15 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
     requested: Optional[Dict[int, Any]] = None
     seeds: Dict[int, str] = {}
     if expand:
-        seeds = resolver_seeds(bv, options.extra_specs)
-        pending = functions_referencing(bv, seeds)
+        seeds = resolver_seeds(bv, options.extra_specs, notices)
+        pending = functions_referencing(bv, seeds, notices)
     else:
         requested = {func.start: func for func in functions or ()}
         pending = _with_callees(requested, options.max_wrapper_depth, options.max_functions)
     result = ResolutionResult()
-    analysis = Analysis(result, [], registry, seeds=len(seeds), hash_libraries=sorted(names or {}))
+    analysis = Analysis(result, [], registry, seeds=len(seeds), hash_libraries=sorted(names or {}), notices=notices)
     followed: Set[int] = set(seeds)
+    capped: List[str] = []  # functions with more MLIL instructions than were scanned
     while pending and analysis.rounds < MAX_ROUNDS:
         analysis.rounds += 1
         for start in sorted(pending):
@@ -2288,6 +2417,8 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
                 progress(f"scanning {getattr(func, 'name', hex(start))} ({len(scanned) + 1} functions)")
             scanner = _FunctionScanner(bv, func, registry, size, address_names, cancelled=cancelled)
             found = scanner.calls()
+            if scanner.instructions_capped:
+                capped.append(f"{getattr(func, 'name', '') or f'sub_{start:x}'} at {start:#x}")
             reason = _skip_reason(func, scanner)
             if reason and not found:
                 analysis.skipped.append((start, str(getattr(func, "name", "") or f"sub_{start:x}"), reason))
@@ -2322,7 +2453,8 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
                 follow.add(item.dest.base.data)  # type: ignore[arg-type]
         follow -= followed
         followed |= follow
-        pending = {start: func for start, func in functions_referencing(bv, follow).items() if start not in scanned}
+        pending = {start: func for start, func in functions_referencing(bv, follow, notices).items()
+                   if start not in scanned}
         if pending and analysis.rounds >= MAX_ROUNDS:
             analysis.round_limit_hit = True
     if cancelled is not None and cancelled():
@@ -2336,6 +2468,10 @@ def analyze(bv: Any, *, functions: Optional[Sequence[Any]] = None, options: Opti
     if analysis.round_limit_hit:
         analysis.notices.append(f"widening stopped after {MAX_ROUNDS} rounds; callers of the wrappers and pointers "
                                 f"found in the last round were not scanned")
+    if capped:
+        shown = ", ".join(capped[:5]) + (", ..." if len(capped) > 5 else "")
+        analysis.notices.append(f"{len(capped)} function(s) have more than {MAX_INSTRUCTIONS} MLIL instructions; only "
+                                f"the first {MAX_INSTRUCTIONS} of each were scanned ({shown})")
     if requested is not None:
         kept = tuple(item for item in result.resolved if item.function in requested)
         used = {address for item in kept for address in item.via}
@@ -2410,6 +2546,17 @@ class ApplySummary:
     not_found: int = 0
     errors: int = 0
     outcomes: Dict[Tuple[int, int], str] = field(default_factory=dict)
+    #: Items handled before the user cancelled (``None``: not cancelled) and the items there were in all.
+    cancelled_after: Optional[int] = None
+    planned: int = 0
+
+    @property
+    def cancel_notice(self) -> Optional[str]:
+        """The run notice of a cancelled annotation pass (``None`` when it was not cancelled)."""
+        if self.cancelled_after is None:
+            return None
+        return (f"annotating was cancelled after {self.cancelled_after} of {self.planned} items; the rest were not "
+                f"applied (their outcome says 'not applied (cancelled)')")
 
     def describe(self) -> str:
         """The non-zero counters in words (errors first), or a note that nothing changed."""
@@ -2444,7 +2591,10 @@ class ApplySummary:
                             (self.not_found, "destination(s) not found")):
             if count:
                 parts.append(f"{count} {text}")
-        return ", ".join(parts) if parts else "nothing was changed"
+        text = ", ".join(parts) if parts else "nothing was changed"
+        if self.cancelled_after is not None:
+            text += f" (cancelled after {self.cancelled_after} of {self.planned} items)"
+        return text
 
 
 @contextmanager
@@ -3078,9 +3228,11 @@ def _typed_slots(result: ResolutionResult, outcomes: Mapping[Tuple[int, int], st
 
 def _type_call_targets(bv: Any, result: ResolutionResult, options: ApplyOptions, prototypes: PrototypeCache,
                        registry: Optional[VariableRegistry], applied: Dict[str, Dict[str, str]],
-                       summary: ApplySummary) -> None:
+                       summary: ApplySummary, steps: Optional["_ApplySteps"] = None) -> None:
     typed = _typed_slots(result, summary.outcomes)
     for target in result.call_targets:
+        if steps is not None:
+            steps.step()
         if target.confidence < options.min_confidence:
             continue
         value = target.target
@@ -3133,98 +3285,150 @@ def _apply_one(bv: Any, item: ResolvedAPI, options: ApplyOptions, prototypes: Pr
     return "comment only (the pointer is not stored)"
 
 
+class _ApplyCancelled(Exception):
+    """The user cancelled :func:`apply_results` (raised between two items, never inside one)."""
+
+
+class _ApplySteps:
+    """Progress and cancellation of :func:`apply_results`: one :meth:`step` before each item."""
+
+    def __init__(self, total: int, progress: Optional[Callable[[str], None]],
+                 cancelled: Optional[Callable[[], bool]]) -> None:
+        self.total = total
+        self.done = 0
+        self._progress = progress
+        self._cancelled = cancelled
+
+    def step(self) -> None:
+        """Count the next item; raises :class:`_ApplyCancelled` when the user cancelled."""
+        if self._cancelled is not None and self._cancelled():
+            raise _ApplyCancelled
+        if self._progress is not None and self.done % APPLY_PROGRESS_EVERY == 0:
+            self._progress(f"item {self.done + 1} of {self.total}")
+        self.done += 1
+
+
 def apply_results(bv: Any, result: ResolutionResult, tables: Sequence[PointerTable] = (),
-                  options: Optional[ApplyOptions] = None, registry: Optional[VariableRegistry] = None) -> ApplySummary:
-    """Write ``result`` into ``bv`` (one undo transaction); see the module docstring."""
+                  options: Optional[ApplyOptions] = None, registry: Optional[VariableRegistry] = None, *,
+                  progress: Optional[Callable[[str], None]] = None,
+                  cancelled: Optional[Callable[[], bool]] = None) -> ApplySummary:
+    """Write ``result`` into ``bv`` (one undo transaction); see the module docstring.
+
+    ``progress`` receives "item i of N" now and then; when ``cancelled`` returns true the pass
+    stops before the next item, keeps what it applied (still one undo step), gives every resolution it did
+    not reach the outcome "not applied (cancelled)" and sets :attr:`ApplySummary.cancelled_after`.
+    """
     options = options or ApplyOptions()
     summary = ApplySummary()
     applied = _applied_names(bv)
     prototypes = PrototypeCache(bv)
     outcomes = summary.outcomes
+    steps = _ApplySteps(len(result.resolved) + len(result.unresolved) + len(result.wrappers) + len(result.stubs)
+                        + len(tables) + len(result.call_targets), progress, cancelled)
     with undo_group(bv):
-        by_site: Dict[int, List[ResolvedAPI]] = {}
-        for item in result.resolved:
-            if item.confidence >= options.min_confidence:
-                by_site.setdefault(item.call_site, []).append(item)
-        for item in result.resolved:
-            if item.confidence < options.min_confidence:
-                summary.below_threshold += 1
-                outcomes[item.key] = f"below the confidence threshold ({item.confidence:.2f} < " \
-                                     f"{options.min_confidence:.2f})"
-                continue
-            try:
-                group = by_site[item.call_site]
-                if options.comments and group[0] is item:
-                    line = table_comment(group) if len(group) > 1 else format_comment(item)
-                    _comment_at(bv, item.call_site, item.function, registry, line)
-                    summary.comments += 1
-                if options.tags and group[0] is item:
-                    if _tag_at(bv, item.call_site, item.function, registry, TAG_RESOLVED,
-                               ", ".join(entry.qualified_name for entry in group[:8]), applied):
-                        summary.tags += 1
-                outcomes[item.key] = _apply_one(bv, item, options, prototypes, registry, applied, summary)
-            except Exception as exc:  # one bad item must not abort the batch
-                summary.errors += 1
-                outcomes[item.key] = f"error: {exc}"[:300]
-                log("warn", f"could not annotate {item.call_site:#x}: {exc}")
-        for unresolved in result.unresolved:
-            try:
-                if options.comments:
-                    _comment_at(bv, unresolved.call_site, unresolved.function, registry,
-                                unresolved_comment(unresolved))
-                    summary.unresolved_commented += 1
-                if options.tags and _tag_at(bv, unresolved.call_site, unresolved.function, registry, TAG_UNRESOLVED,
-                                            f"{unresolved.resolver}: {unresolved.reason}", applied):
-                    summary.tags += 1
-            except Exception as exc:
-                summary.errors += 1
-                log("warn", f"could not comment the unresolved call at {unresolved.call_site:#x}: {exc}")
-        taken: Dict[str, int] = {}  # function names given in this run -> their function
-        for wrapper in result.wrappers:
-            try:
-                _apply_wrapper(bv, wrapper, options, applied, summary, taken)
-            except Exception as exc:
-                summary.errors += 1
-                log("warn", f"could not annotate wrapper {wrapper.addr:#x}: {exc}")
-        for stub in result.stubs:
-            if stub.confidence < options.min_confidence:
-                continue
-            try:
-                _apply_stub(bv, stub, options, prototypes, applied, summary, taken)
-            except Exception as exc:
-                summary.errors += 1
-                log("warn", f"could not annotate stub {stub.addr:#x}: {exc}")
-        if options.struct_mode != "off":
-            # the field resolutions by call site (the tables below look up their own call sites only)
-            field_items: Dict[int, List[ResolvedAPI]] = {}
+        try:
+            _apply_all(bv, result, tables, options, registry, summary, applied, prototypes, steps)
+        except _ApplyCancelled:
+            summary.cancelled_after = steps.done
+            summary.planned = steps.total
             for item in result.resolved:
-                if item.dest.kind == DEST_FIELD:
-                    field_items.setdefault(item.call_site, []).append(item)
-            for table in tables:
-                if all(entry.confidence < options.min_confidence for entry in table.entries):
-                    continue
-                try:
-                    done = _define_struct(bv, table, options, prototypes, registry, applied, summary)
-                except Exception as exc:
-                    summary.errors += 1
-                    log("warn", f"could not define {table.default_name}: {exc}")
-                    continue
-                if table.kind == KIND_GLOBAL:
-                    continue
-                members = dict(zip((entry.call_site for entry in table.entries), table.member_names()))
-                for site, member in members.items():
-                    for item in field_items.get(site, ()):
-                        if outcomes.get(item.key, "").startswith("comment only (structure field"):
-                            outcomes[item.key] = (f"applied as {table.default_name}.{member}" if done
-                                                  else f"comment only (member {member} of the structure "
-                                                       f"{table.default_name})")
-        if options.type_call_sites and options.apply_types:
-            _type_call_targets(bv, result, options, prototypes, registry, applied, summary)
+                outcomes.setdefault(item.key, "not applied (cancelled)")
+            log("warn", summary.cancel_notice or "")
         try:
             _store_applied(bv, applied)
         except Exception as exc:
             log("warn", f"could not record the applied names: {exc}")
     return summary
+
+
+def _apply_all(bv: Any, result: ResolutionResult, tables: Sequence[PointerTable], options: ApplyOptions,
+               registry: Optional[VariableRegistry], summary: ApplySummary, applied: Dict[str, Dict[str, str]],
+               prototypes: PrototypeCache, steps: _ApplySteps) -> None:
+    """The body of :func:`apply_results` (inside its undo group)."""
+    outcomes = summary.outcomes
+    by_site: Dict[int, List[ResolvedAPI]] = {}
+    for item in result.resolved:
+        if item.confidence >= options.min_confidence:
+            by_site.setdefault(item.call_site, []).append(item)
+    for item in result.resolved:
+        steps.step()
+        if item.confidence < options.min_confidence:
+            summary.below_threshold += 1
+            outcomes[item.key] = f"below the confidence threshold ({item.confidence:.2f} < " \
+                                 f"{options.min_confidence:.2f})"
+            continue
+        try:
+            group = by_site[item.call_site]
+            if options.comments and group[0] is item:
+                line = table_comment(group) if len(group) > 1 else format_comment(item)
+                _comment_at(bv, item.call_site, item.function, registry, line)
+                summary.comments += 1
+            if options.tags and group[0] is item:
+                if _tag_at(bv, item.call_site, item.function, registry, TAG_RESOLVED,
+                           ", ".join(entry.qualified_name for entry in group[:8]), applied):
+                    summary.tags += 1
+            outcomes[item.key] = _apply_one(bv, item, options, prototypes, registry, applied, summary)
+        except Exception as exc:  # one bad item must not abort the batch
+            summary.errors += 1
+            outcomes[item.key] = f"error: {exc}"[:300]
+            log("warn", f"could not annotate {item.call_site:#x}: {exc}")
+    for unresolved in result.unresolved:
+        steps.step()
+        try:
+            if options.comments:
+                _comment_at(bv, unresolved.call_site, unresolved.function, registry,
+                            unresolved_comment(unresolved))
+                summary.unresolved_commented += 1
+            if options.tags and _tag_at(bv, unresolved.call_site, unresolved.function, registry, TAG_UNRESOLVED,
+                                        f"{unresolved.resolver}: {unresolved.reason}", applied):
+                summary.tags += 1
+        except Exception as exc:
+            summary.errors += 1
+            log("warn", f"could not comment the unresolved call at {unresolved.call_site:#x}: {exc}")
+    taken: Dict[str, int] = {}  # function names given in this run -> their function
+    for wrapper in result.wrappers:
+        steps.step()
+        try:
+            _apply_wrapper(bv, wrapper, options, applied, summary, taken)
+        except Exception as exc:
+            summary.errors += 1
+            log("warn", f"could not annotate wrapper {wrapper.addr:#x}: {exc}")
+    for stub in result.stubs:
+        steps.step()
+        if stub.confidence < options.min_confidence:
+            continue
+        try:
+            _apply_stub(bv, stub, options, prototypes, applied, summary, taken)
+        except Exception as exc:
+            summary.errors += 1
+            log("warn", f"could not annotate stub {stub.addr:#x}: {exc}")
+    if options.struct_mode != "off":
+        # the field resolutions by call site (the tables below look up their own call sites only)
+        field_items: Dict[int, List[ResolvedAPI]] = {}
+        for item in result.resolved:
+            if item.dest.kind == DEST_FIELD:
+                field_items.setdefault(item.call_site, []).append(item)
+        for table in tables:
+            steps.step()
+            if all(entry.confidence < options.min_confidence for entry in table.entries):
+                continue
+            try:
+                done = _define_struct(bv, table, options, prototypes, registry, applied, summary)
+            except Exception as exc:
+                summary.errors += 1
+                log("warn", f"could not define {table.default_name}: {exc}")
+                continue
+            if table.kind == KIND_GLOBAL:
+                continue
+            members = dict(zip((entry.call_site for entry in table.entries), table.member_names()))
+            for site, member in members.items():
+                for item in field_items.get(site, ()):
+                    if outcomes.get(item.key, "").startswith("comment only (structure field"):
+                        outcomes[item.key] = (f"applied as {table.default_name}.{member}" if done
+                                              else f"comment only (member {member} of the structure "
+                                                   f"{table.default_name})")
+    if options.type_call_sites and options.apply_types:
+        _type_call_targets(bv, result, options, prototypes, registry, applied, summary, steps)
 
 
 # --------------------------------------------------------------------------- manual naming
@@ -3697,11 +3901,12 @@ def stored_text(bv: Any) -> Optional[str]:
     return raw if isinstance(raw, str) else None
 
 
-def _picker_libraries(bv: Any) -> List[Any]:
+def _picker_libraries(bv: Any, notices: Optional[List[str]] = None, purpose: str = "the API picker") -> List[Any]:
     """The view's own type libraries plus the platform's libraries for :data:`PICKER_LIBRARIES`.
 
     Reading every object of every platform library (hundreds on Windows) would stall the UI, so the picker
-    only looks at the libraries the binary uses and at the DLLs malware commonly resolves at run time.
+    only looks at the libraries the binary uses and at the DLLs malware commonly resolves at run time.  At
+    most :data:`MAX_TYPE_LIBRARIES` are returned (a warning, and a note in ``notices``, when there are more).
     """
     libraries: List[Any] = []
     seen = set()
@@ -3722,16 +3927,22 @@ def _picker_libraries(bv: Any) -> List[Any]:
         if isinstance(name, str) and name not in seen:
             seen.add(name)
             libraries.append(library)
+    if len(libraries) > MAX_TYPE_LIBRARIES:
+        _cap_notice(notices, _library_cap_text(purpose))
     return libraries[:MAX_TYPE_LIBRARIES]
 
 
 def api_candidate_sources(bv: Any, limit: int = MAX_CANDIDATES) -> Dict[str, List[Tuple[str, Optional[str]]]]:
     """Names for the API picker -> ``(label, module)`` sources: earlier results, resolution APIs, type libraries."""
     sources: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+    dropped = [False]  # a name was left out because the limit was reached
 
     def add(name: object, label: str, module: Optional[str]) -> None:
         text = str(name) if name is not None else ""
-        if not text or (text not in sources and len(sources) >= limit):
+        if not text:
+            return
+        if text not in sources and len(sources) >= limit:
+            dropped[0] = True
             return
         entries = sources.setdefault(text, [])
         if (label, module) not in entries and len(entries) < 8:
@@ -3747,14 +3958,21 @@ def api_candidate_sources(bv: Any, limit: int = MAX_CANDIDATES) -> Dict[str, Lis
         add(spec.name, "resolution API", None)
     for library in _picker_libraries(bv):
         if len(sources) >= limit:
+            dropped[0] = True  # the libraries after this one are not read
             break
         library_name = str(getattr(library, "name", "") or "")
         try:
             objects = getattr(library, "named_objects", None) or {}
-            for qualified_name in itertools.islice(objects, limit):
+            for count, qualified_name in enumerate(objects):
+                if count >= limit:
+                    dropped[0] = True
+                    break
                 add(qualified_name, library_name, canonical_module(library_name) or None)
         except Exception:
             continue
+    if dropped[0]:
+        log("warn", f"API picker: the list stopped at its limit of {limit} names; names of the type libraries "
+                    f"after that point are not offered")
     return sources
 
 

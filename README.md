@@ -66,7 +66,8 @@ functions* setting (see below).
   `netapi32`, `wtsapi32`, `version`, `gdi32`, `rpcrt4`, `sechost`, `dnsapi`, `userenv`, `mpr`,
   `libc.so.6`, `libdl.so.2` and `libSystem.B.dylib`. Exports of other libraries (`amsi.dll`,
   `dbgcore.dll`, `ntoskrnl.exe`, ...) are only matched once the *Hash libraries* setting names them
-  (`*` searches every type library of the platform). The report names the libraries searched.
+  (`*` searches every type library of the platform, up to 512; the report warns when the platform has
+  more). The report names the libraries searched.
   Algorithms:
   `ror13`, `ror13_nul`, `ror7`, `ror13_module` (Metasploit `block_api`), `crc32`, `djb2`,
   `djb2_xor`, `sdbm`, `fnv1_32`, `fnv1a_32`, `fnv1a_64`, `jenkins`; variations `case=upper|lower`,
@@ -168,7 +169,7 @@ on the same view is refused with a message.
 
 | Command | What it does |
 |---|---|
-| Plugins > API Typer > Resolve APIs | Scan the binary (after Binary Ninja's analysis has finished), apply the results and show a report. |
+| Plugins > API Typer > Resolve APIs | Scan the binary (after Binary Ninja's analysis has finished), apply the results and show a report. Waiting for the analysis and annotating show progress and can be cancelled; a cancelled annotation pass keeps what it applied (still one undo step), marks the other resolutions `not applied (cancelled)` and says so in the report. |
 | Plugins > API Typer > Resolve APIs in Current Function | The same for the calls in one function. Its callees are scanned too (up to the wrapper depth) so that wrappers it calls are recognised; its own call sites are annotated, and so are the wrappers they go through (comments, names). The stored results of earlier runs are updated with this function's entries, not replaced. |
 | Plugins > API Typer > Name Pointer as API... | Fuzzy-search an API (`valloc` finds `VirtualAlloc`) and apply its name and prototype. On data the pointer slot is named; on an instruction the global it calls through, loads or stores, the variable it calls through or assigns, or -- for a call through a computed pointer -- the call's type. Code bytes are never turned into data. The choices show the module (`VirtualAlloc  (kernel32.dll)`), and the prototype comes from that module. |
 | Plugins > API Typer > Treat Function as Resolver... | Declare the current function as a resolver by name (like `GetProcAddress`), by hash, or as a module loader: answer which arguments hold the name/hash and the module, and the entry is added to *Additional resolver functions* for this file (bound to the function's address, so a later rename does not break it; a function name longer than 256 characters is written as `sub_<address>`). Offers to run *Resolve APIs* right away. |
@@ -188,7 +189,9 @@ threshold (...)`, `comment only (...)` with the reason, `destination not found (
 Further sections: wrapper functions, lazy-binding stubs, pointer tables (as C), unresolved resolver
 calls with the reason, possible custom resolvers, and functions that could not be scanned (Binary
 Ninja skipped them, no IL). Warnings say when a run was incomplete (the 20,000-function limit, the
-250,000-call-site limit, the 6-round widening limit, the time limit of the custom-resolver search).
+250,000-call-site limit, the 6-round widening limit, the work and time limits of the custom-resolver
+search, a function with more MLIL instructions than are scanned, a limit on symbols, code references,
+type libraries or export names, or an annotation pass that was cancelled).
 When the binary calls no
 known resolution API, the report says so and explains how to declare the binary's own resolver.
 
