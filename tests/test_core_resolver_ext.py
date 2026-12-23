@@ -560,6 +560,40 @@ def test_hash_matches_at_the_lookup_limit_say_at_least(blob):
     assert "at least" not in entry.reason
 
 
+def test_a_name_exported_by_many_modules_does_not_hide_a_colliding_name(blob):
+    names = ["".join(parts) for parts in itertools.product(("Ez", "FY"), repeat=5)]
+    djb2 = HashSpec("djb2")
+    value = compute_hash(djb2, names[0])
+    specs, errors = parse_extra_resolvers(["name=djb, role=hash, hash=1, algo=djb2"])
+    assert not errors
+    exports = {f"lib{index:03}.dll": [names[0]] for index in range(MAX_MATCHES + 2)}
+    exports["late.dll"] = [names[1]]  # collides with names[0], behind more than MAX_MATCHES exporters
+    eng = engine(blob, extra_specs=specs, export_names=exports)
+    result = eng.resolve([call(0x401050, "djb", Value.const(value))])
+    assert not result.resolved  # before: resolved as names[0] although names[1] has the same hash
+    (entry,) = result.unresolved
+    assert entry.reason == f"the hash {value:#x} matches several exports: {', '.join(sorted(names[:2]))}"
+    exactly = engine(blob, extra_specs=specs, export_names={"many.dll": names[:MAX_MATCHES]})
+    (entry,) = exactly.resolve([call(0x401050, "djb", Value.const(value))]).unresolved
+    assert "at least" not in entry.reason  # exactly MAX_MATCHES names: none left out
+
+
+def test_a_lookup_stopped_by_the_pair_cap_never_resolves_as_unique(blob, monkeypatch):
+    import api_typer.core.hashes as hashes
+
+    monkeypatch.setattr(hashes, "MAX_LOOKUP_PAIRS", 3)
+    djb2 = HashSpec("djb2")
+    value = compute_hash(djb2, "Ez")
+    specs, errors = parse_extra_resolvers(["name=djb, role=hash, hash=1, algo=djb2"])
+    assert not errors
+    eng = engine(blob, extra_specs=specs, export_names={f"lib{index}.dll": ["Ez"] for index in range(5)})
+    result = eng.resolve([call(0x401050, "djb", Value.const(value))])
+    assert not result.resolved
+    (entry,) = result.unresolved
+    assert entry.reason == (f"the hash {value:#x} matches several exports: Ez, ... "
+                            "(at least 3 matches; the lookup stops there)")
+
+
 def test_hash_resolver_with_module_hash_handle_and_metasploit(blob):
     ror13 = HashSpec("ror13")
     kb = blob.cstr("kernelbase.dll")

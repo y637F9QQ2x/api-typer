@@ -44,7 +44,7 @@ from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .errors import AnalysisCancelled, LimitError, ParseError
-from .hashes import MAX_MATCHES, HashIndex, HashSpec
+from .hashes import HashIndex, HashSpec
 from .models import (
     ADDR_OF,
     CALL,
@@ -1553,9 +1553,9 @@ class ResolutionEngine:
                 modules = found
             else:
                 notes.append(f"module hash {module_hash.data & spec.mask:#x} matches no known module")  # type: ignore
-        matches = index.lookup(number, modules) if modules else []
+        matches, truncated = index.lookup_names(number, modules) if modules else ([], False)
         if not matches:
-            matches = index.lookup(number)
+            matches, truncated = index.lookup_names(number)
             if matches and modules:
                 notes.append(f"not exported by {', '.join(sorted(modules))} as far as the type libraries know")
         names = sorted({name for _module, name in matches})
@@ -1563,10 +1563,10 @@ class ResolutionEngine:
             searched = len(self._export_names)
             return _Text(reason=f"no export of the {searched} searched librar{'y' if searched == 1 else 'ies'} has "
                                 f"the hash {number:#x} ({spec.describe()})")
-        if len(names) > 1:
-            shown = ", ".join(names[:6]) + (", ..." if len(names) > 6 else "")
-            capped = (f" (at least {MAX_MATCHES} matches; the lookup stops there)"
-                      if len(matches) >= MAX_MATCHES else "")
+        if len(names) > 1 or truncated:
+            # a truncated lookup may hide another name with the same hash, so it never resolves as unique
+            shown = ", ".join(names[:6]) + (", ..." if len(names) > 6 or truncated else "")
+            capped = f" (at least {len(matches)} matches; the lookup stops there)" if truncated else ""
             return _Text(reason=f"the hash {number:#x} matches several exports: {shown}{capped}")
         owners = sorted({canonical_module(owner) for owner, name in matches})
         return _Text(text=names[0], factor=HASH_FACTOR, notes=tuple(notes),

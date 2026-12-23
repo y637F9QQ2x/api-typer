@@ -43,13 +43,31 @@ def test_the_symbol_limit_is_reported(monkeypatch):
 
 def test_the_code_reference_limit_is_reported_as_at_least(monkeypatch):
     pe, main = basic_pe()
+    other = pe.function(0x2000)
+    pe.bv.add_code_ref(other, pe.at(0x2004), pe.at(0x3000))  # a second reference to LoadLibraryA
     monkeypatch.setattr(adapter, "MAX_REFS_PER_ADDRESS", 1)
     notices = []
     assert adapter.functions_referencing(pe.bv, [pe.at(0x3000)], notices) == {main.start: main}
     assert notices == [f"at least 1 code references to {pe.at(0x3000):#x}; only the first 1 were followed"]
     monkeypatch.setattr(adapter, "MAX_REFS_PER_ADDRESS", 1000)
-    assert adapter.functions_referencing(pe.bv, [pe.at(0x3000)], notices) == {main.start: main}
+    assert adapter.functions_referencing(pe.bv, [pe.at(0x3000)], notices) == {main.start: main,
+                                                                               other.start: other}
     assert len(notices) == 1
+
+
+def test_exactly_the_code_reference_limit_is_not_reported(monkeypatch):
+    pe, main = basic_pe()
+    other = pe.function(0x2000)
+    pe.bv.add_code_ref(other, pe.at(0x2004), pe.at(0x3000))
+    monkeypatch.setattr(adapter, "MAX_REFS_PER_ADDRESS", 2)  # exactly two references: none left out
+    notices = []
+    assert adapter.functions_referencing(pe.bv, [pe.at(0x3000)], notices) == {main.start: main,
+                                                                               other.start: other}
+    assert notices == []
+    pe2, main2 = basic_pe()
+    monkeypatch.setattr(adapter, "MAX_REFS_PER_ADDRESS", 1)  # one reference, cap one: nothing dropped
+    assert adapter.functions_referencing(pe2.bv, [pe2.at(0x3000)], notices) == {main2.start: main2}
+    assert notices == []
 
 
 def test_the_instruction_limit_of_a_function_is_reported(monkeypatch):
@@ -340,6 +358,52 @@ def test_a_cancelled_annotation_pass_keeps_what_it_applied(monkeypatch):
                                      f"not applied (their outcome says 'not applied (cancelled)')")
     assert summary.cancel_notice in warnings()
     assert "api_table_140006000" not in bv.types  # the tables come later
+
+
+def test_a_cancelled_pass_keeps_the_threshold_reason_of_items_it_did_not_reach():
+    pe, _main = basic_pe()
+    analysis = adapter.analyze(pe.bv)
+    resolved = analysis.result.resolved
+    options = adapter.ApplyOptions(min_confidence=1.5)  # every resolution is below the threshold
+    summary = adapter.apply_results(pe.bv, analysis.result, analysis.tables, options, analysis.registry,
+                                    cancelled=cancel_after(1))
+    assert summary.cancelled_after == 1 and len(resolved) == 3
+    assert summary.below_threshold == 3  # before: 1 (only the item reached before the cancel)
+    assert [summary.outcomes[item.key] for item in resolved] == [
+        f"below the confidence threshold ({item.confidence:.2f} < 1.50)" for item in resolved]
+    pe2, _main = basic_pe()
+    analysis2 = adapter.analyze(pe2.bv)
+    summary2 = adapter.apply_results(pe2.bv, analysis2.result, analysis2.tables, adapter.ApplyOptions(),
+                                     analysis2.registry, cancelled=cancel_after(1))
+    assert summary2.below_threshold == 0  # items above the threshold still say "not applied (cancelled)"
+    assert [summary2.outcomes[item.key] for item in analysis2.result.resolved[1:]] == ["not applied (cancelled)"] * 2
+
+
+@pytest.mark.parametrize("struct_mode, type_call_sites, apply_types", [
+    ("off", True, True), ("types", False, True), ("types", True, False), ("off", False, False)])
+def test_the_progress_total_counts_only_the_items_the_pass_visits(monkeypatch, struct_mode, type_call_sites,
+                                                                  apply_types):
+    pe, _main = basic_pe()
+    analysis = adapter.analyze(pe.bv)
+    result = analysis.result
+    assert analysis.tables and result.call_targets  # both would be counted by mistake
+    progress = []
+    monkeypatch.setattr(adapter, "APPLY_PROGRESS_EVERY", 1)
+    options = adapter.ApplyOptions(struct_mode=struct_mode, type_call_sites=type_call_sites,
+                                   apply_types=apply_types)
+    total = len(result.resolved) + len(result.unresolved) + len(result.wrappers) + len(result.stubs)
+    if struct_mode != "off":
+        total += len(analysis.tables)
+    if type_call_sites and apply_types:
+        total += len(result.call_targets)
+    adapter.apply_results(pe.bv, result, analysis.tables, options, analysis.registry, progress=progress.append,
+                          cancelled=lambda: False)
+    assert progress == [f"item {index} of {total}" for index in range(1, total + 1)]  # ends at "N of N"
+    pe2, _main = basic_pe()
+    analysis2 = adapter.analyze(pe2.bv)
+    summary = adapter.apply_results(pe2.bv, analysis2.result, analysis2.tables, options, analysis2.registry,
+                                    cancelled=cancel_after(1))
+    assert summary.planned == total
 
 
 @pytest.mark.parametrize("count", range(0, 12))

@@ -28,7 +28,7 @@ import binascii
 import itertools
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .errors import LimitError, ParseError
 from .normalizer import canonical_module
@@ -49,6 +49,8 @@ MAX_NAMES = 1_000_000
 MAX_NAME_LEN = 512
 #: Most candidates reported for one hash value (every pair is indexed; the cap applies to what is returned).
 MAX_MATCHES = 16
+#: Most ``(module, name)`` pairs :meth:`HashIndex.lookup_names` examines for one hash value.
+MAX_LOOKUP_PAIRS = 4096
 CASES = frozenset({"none", "upper", "lower"})
 
 
@@ -304,6 +306,30 @@ class HashIndex:
                 if len(found) >= MAX_MATCHES:
                     break
         return found
+
+    def lookup_names(self, value: int,
+                     modules: Optional[Sequence[str]] = None) -> Tuple[List[Tuple[str, str]], bool]:
+        """Like :meth:`lookup`, but capped on distinct names instead of pairs.
+
+        Returns every pair of the first :data:`MAX_MATCHES` distinct names (at most
+        :data:`MAX_LOOKUP_PAIRS` pairs) and whether the lookup stopped early, i.e. more pairs
+        exist that were not returned (so another name may share the hash).
+        """
+        if not isinstance(value, int) or isinstance(value, bool):
+            return [], False
+        bucket = self._apis.get(value & self.spec.mask, {})
+        wanted = {_canon(module) for module in modules} if modules else None
+        found: List[Tuple[str, str]] = []
+        seen: Set[str] = set()
+        for canonical, pairs in bucket.items():
+            if wanted is not None and canonical not in wanted:
+                continue
+            for pair in pairs:
+                if len(found) >= MAX_LOOKUP_PAIRS or (pair[1] not in seen and len(seen) >= MAX_MATCHES):
+                    return found, True
+                seen.add(pair[1])
+                found.append(pair)
+        return found, False
 
     def lookup_module(self, value: int) -> List[str]:
         """Module names whose name hash is ``value``."""

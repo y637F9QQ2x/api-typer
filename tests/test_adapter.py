@@ -402,7 +402,8 @@ def test_code_references_are_capped_by_the_core(monkeypatch):
 
     monkeypatch.setattr(pe.bv, "get_code_refs", recording)
     assert adapter.functions_referencing(pe.bv, [pe.at(0x3000)]) == {main.start: main}
-    assert requested == [adapter.MAX_REFS_PER_ADDRESS]  # Binary Ninja builds no more references than are used
+    # Binary Ninja builds no more references than are used (one past the cap tells whether any were left out)
+    assert requested == [adapter.MAX_REFS_PER_ADDRESS + 1]
 
 
 def test_analysis_limits_and_cancellation():

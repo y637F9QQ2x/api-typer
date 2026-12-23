@@ -526,20 +526,21 @@ def resolver_seeds(bv: Any, extra: Optional[Mapping[str, ResolverSpec]] = None,
 def functions_referencing(bv: Any, addresses: Iterable[int], notices: Optional[List[str]] = None) -> Dict[int, Any]:
     """Start address -> function for every function with a code reference to one of ``addresses``.
 
-    At most :data:`MAX_REFS_PER_ADDRESS` references are read per address; reaching that many is noted in
-    ``notices`` (there may be more).
+    At most :data:`MAX_REFS_PER_ADDRESS` references are followed per address; one more is read to tell
+    whether any were left out, which is noted in ``notices``.
     """
     found: Dict[int, Any] = {}
     for address in sorted(set(addresses)):
         try:
-            refs = list(itertools.islice(bv.get_code_refs(address, max_items=MAX_REFS_PER_ADDRESS),
-                                         MAX_REFS_PER_ADDRESS))
+            refs = list(itertools.islice(bv.get_code_refs(address, max_items=MAX_REFS_PER_ADDRESS + 1),
+                                         MAX_REFS_PER_ADDRESS + 1))
         except Exception as exc:
             log("debug", f"no code references for {address:#x}: {exc}")
             continue
-        if len(refs) >= MAX_REFS_PER_ADDRESS:
+        if len(refs) > MAX_REFS_PER_ADDRESS:
             _cap_notice(notices, f"at least {MAX_REFS_PER_ADDRESS} code references to {address:#x}; only the first "
                                  f"{MAX_REFS_PER_ADDRESS} were followed")
+            del refs[MAX_REFS_PER_ADDRESS:]
         for ref in refs:
             func = getattr(ref, "function", None)
             start = getattr(func, "start", None)
@@ -3285,6 +3286,11 @@ def _apply_one(bv: Any, item: ResolvedAPI, options: ApplyOptions, prototypes: Pr
     return "comment only (the pointer is not stored)"
 
 
+def _below_threshold(item: ResolvedAPI, options: ApplyOptions) -> str:
+    """The outcome of a resolution below ``options.min_confidence``."""
+    return f"below the confidence threshold ({item.confidence:.2f} < {options.min_confidence:.2f})"
+
+
 class _ApplyCancelled(Exception):
     """The user cancelled :func:`apply_results` (raised between two items, never inside one)."""
 
@@ -3316,15 +3322,21 @@ def apply_results(bv: Any, result: ResolutionResult, tables: Sequence[PointerTab
 
     ``progress`` receives "item i of N" now and then; when ``cancelled`` returns true the pass
     stops before the next item, keeps what it applied (still one undo step), gives every resolution it did
-    not reach the outcome "not applied (cancelled)" and sets :attr:`ApplySummary.cancelled_after`.
+    not reach the outcome "not applied (cancelled)" (or its below-the-threshold outcome when it is below
+    ``min_confidence``) and sets :attr:`ApplySummary.cancelled_after`.
     """
     options = options or ApplyOptions()
     summary = ApplySummary()
     applied = _applied_names(bv)
     prototypes = PrototypeCache(bv)
     outcomes = summary.outcomes
-    steps = _ApplySteps(len(result.resolved) + len(result.unresolved) + len(result.wrappers) + len(result.stubs)
-                        + len(tables) + len(result.call_targets), progress, cancelled)
+    # count exactly the items _apply_all visits (one step each)
+    total = len(result.resolved) + len(result.unresolved) + len(result.wrappers) + len(result.stubs)
+    if options.struct_mode != "off":
+        total += len(tables)
+    if options.type_call_sites and options.apply_types:
+        total += len(result.call_targets)
+    steps = _ApplySteps(total, progress, cancelled)
     with undo_group(bv):
         try:
             _apply_all(bv, result, tables, options, registry, summary, applied, prototypes, steps)
@@ -3332,7 +3344,13 @@ def apply_results(bv: Any, result: ResolutionResult, tables: Sequence[PointerTab
             summary.cancelled_after = steps.done
             summary.planned = steps.total
             for item in result.resolved:
-                outcomes.setdefault(item.key, "not applied (cancelled)")
+                if item.key in outcomes:
+                    continue
+                if item.confidence < options.min_confidence:  # would have been skipped anyway: say why
+                    summary.below_threshold += 1
+                    outcomes[item.key] = _below_threshold(item, options)
+                else:
+                    outcomes[item.key] = "not applied (cancelled)"
             log("warn", summary.cancel_notice or "")
         try:
             _store_applied(bv, applied)
@@ -3354,8 +3372,7 @@ def _apply_all(bv: Any, result: ResolutionResult, tables: Sequence[PointerTable]
         steps.step()
         if item.confidence < options.min_confidence:
             summary.below_threshold += 1
-            outcomes[item.key] = f"below the confidence threshold ({item.confidence:.2f} < " \
-                                 f"{options.min_confidence:.2f})"
+            outcomes[item.key] = _below_threshold(item, options)
             continue
         try:
             group = by_site[item.call_site]

@@ -160,3 +160,28 @@ def test_hash_index_keeps_every_module_of_a_crowded_hash(monkeypatch):
     assert index.names() == frozenset({"DllMain"})
     monkeypatch.setattr(module, "MAX_MATCHES", 3)
     assert [pair[0] for pair in index.lookup(value)] == ["lib000.dll", "lib001.dll", "lib002.dll"]
+
+
+def test_lookup_names_caps_distinct_names_not_pairs(monkeypatch):
+    import api_typer.core.hashes as module
+
+    spec = HashSpec("djb2")
+    first, second = "Ez", "FY"  # djb2 collision: the same hash
+    value = compute_hash(spec, first)
+    assert compute_hash(spec, second) == value
+    names = {f"lib{index:03}.dll": [first] for index in range(module.MAX_MATCHES + 4)}
+    names["late.dll"] = [second]  # a colliding name behind more than MAX_MATCHES exporters of the first
+    index = HashIndex(spec, names)
+    assert {name for _module, name in index.lookup(value)} == {first}  # the pair cap hides the second name
+    pairs, truncated = index.lookup_names(value)
+    assert {name for _module, name in pairs} == {first, second} and not truncated
+    assert len(pairs) == module.MAX_MATCHES + 5
+    assert index.lookup_names(value, ["late"]) == ([("late.dll", second)], False)
+    assert index.lookup_names(True) == ([], False)  # type: ignore[arg-type]
+    monkeypatch.setattr(module, "MAX_MATCHES", 1)  # a second distinct name stops the lookup
+    pairs, truncated = index.lookup_names(value)
+    assert truncated and {name for _module, name in pairs} == {first}
+    monkeypatch.setattr(module, "MAX_MATCHES", 16)
+    monkeypatch.setattr(module, "MAX_LOOKUP_PAIRS", 3)  # the hard pair cap
+    pairs, truncated = index.lookup_names(value)
+    assert truncated and len(pairs) == 3
