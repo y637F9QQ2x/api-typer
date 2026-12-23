@@ -554,7 +554,7 @@ def test_hash_matches_at_the_lookup_limit_say_at_least(blob):
     eng = engine(blob, extra_specs=specs, export_names={"many.dll": names})
     (entry,) = eng.resolve([call(0x401050, "djb", Value.const(value))]).unresolved
     assert entry.reason.startswith(f"the hash {value:#x} matches several exports: ")
-    assert entry.reason.endswith(f", ... (at least {MAX_MATCHES} matches; the lookup stops there)")
+    assert entry.reason.endswith(f", ... (at least {MAX_MATCHES} module exports; the lookup stops there)")
     few = engine(blob, extra_specs=specs, export_names={"few.dll": names[:MAX_MATCHES - 1]})
     (entry,) = few.resolve([call(0x401050, "djb", Value.const(value))]).unresolved
     assert "at least" not in entry.reason
@@ -591,7 +591,26 @@ def test_a_lookup_stopped_by_the_pair_cap_never_resolves_as_unique(blob, monkeyp
     assert not result.resolved
     (entry,) = result.unresolved
     assert entry.reason == (f"the hash {value:#x} matches several exports: Ez, ... "
-                            "(at least 3 matches; the lookup stops there)")
+                            "(at least 3 module exports; the lookup stops there)")
+
+
+def test_the_truncated_hash_reason_counts_module_exports_not_names(blob):
+    # 16 distinct colliding names, the first exported by 5 modules, plus a 17th name: the
+    # distinct-name cap stops the lookup after 20 (module, name) pairs, and the reason says so
+    names = ["".join(parts) for parts in itertools.product(("Ez", "FY"), repeat=5)]
+    djb2 = HashSpec("djb2")
+    value = compute_hash(djb2, names[0])
+    specs, errors = parse_extra_resolvers(["name=djb, role=hash, hash=1, algo=djb2"])
+    assert not errors
+    exports = {f"dup{index}.dll": [names[0]] for index in range(5)}
+    exports["many.dll"] = names[1:MAX_MATCHES + 1]
+    eng = engine(blob, extra_specs=specs, export_names=exports)
+    result = eng.resolve([call(0x401050, "djb", Value.const(value))])
+    assert not result.resolved
+    (entry,) = result.unresolved
+    pairs = 5 + MAX_MATCHES - 1
+    assert entry.reason.endswith(f", ... (at least {pairs} module exports; the lookup stops there)")
+    assert f"at least {pairs} matches" not in entry.reason
 
 
 def test_hash_resolver_with_module_hash_handle_and_metasploit(blob):

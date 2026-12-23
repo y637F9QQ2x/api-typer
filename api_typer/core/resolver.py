@@ -1566,7 +1566,8 @@ class ResolutionEngine:
         if len(names) > 1 or truncated:
             # a truncated lookup may hide another name with the same hash, so it never resolves as unique
             shown = ", ".join(names[:6]) + (", ..." if len(names) > 6 or truncated else "")
-            capped = f" (at least {len(matches)} matches; the lookup stops there)" if truncated else ""
+            # len(matches) counts (module, name) pairs, so the lower bound names that unit
+            capped = f" (at least {len(matches)} module exports; the lookup stops there)" if truncated else ""
             return _Text(reason=f"the hash {number:#x} matches several exports: {shown}{capped}")
         owners = sorted({canonical_module(owner) for owner, name in matches})
         return _Text(text=names[0], factor=HASH_FACTOR, notes=tuple(notes),
