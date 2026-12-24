@@ -9,29 +9,29 @@ reads as `VirtualAlloc(...)` in the decompiler.
 For every call to a known (or declared) resolution API, API Typer works out which API is resolved
 and where the returned pointer goes, then applies:
 
-- **a name** to the destination: a global pointer slot (`data_140006000` becomes `VirtualAlloc`) or a
-  local variable that holds the pointer (a register spilled to a stack variable names the stack
+- a name for the destination, either a global pointer slot (`data_140006000` becomes `VirtualAlloc`)
+  or a local variable that holds the pointer (a register spilled to a stack variable names the stack
   variable, and the copies get the same type);
-- **a type**: a pointer to the API's prototype from the platform's type libraries, or from the
-  binary's own function of that name (`void*` when no prototype is known);
-- **a call type** on indirect calls through pointers that cannot be named: a variable reused for
+- a type for the destination: a pointer to the API's prototype from the platform's type libraries or
+  from the binary's own function of that name (`void*` when no prototype is known);
+- a call type on indirect calls through pointers that cannot be named: a variable reused for
   several APIs, a structure field, a call result used directly;
-- **a comment** at the call site, e.g. `api-typer: kernel32!VirtualAlloc via GetProcAddress, confidence 1.00`,
+- a comment at the call site, e.g. `api-typer: kernel32!VirtualAlloc via GetProcAddress, confidence 1.00`,
   and on resolver calls whose API could not be determined (with the reason);
-- **tags** (`API Typer`, `API Typer: unresolved`), so that the Tags sidebar lists every call site;
-- **structure types** for pointer tables and context structures (see below);
-- for detected **wrappers** a function comment, a name if the function still has Binary Ninja's
+- tags (`API Typer`, `API Typer: unresolved`), so that the Tags sidebar lists every call site;
+- structure types for pointer tables and context structures (see below);
+- for each detected wrapper, a function comment, a name if the function still has Binary Ninja's
   default name `sub_<address>` / `j_sub_<address>` (`GetProcAddress_wrapper`, `get_VirtualAlloc`,
   `get_ntdll_handle`) and a `char const*` / `wchar16 const*` type for the name parameter;
-  **lazy-binding stubs** become `<API>_stub` with the API's prototype. Functions named by an
-  export, an ELF symbol table, PDB/DWARF debug information or a signature match keep their name,
-  and so do globals named by an export, a symbol table or debug information (only an address-derived
-  default name such as `data_140006010` is replaced).
+- for each lazy-binding stub, the name `<API>_stub` and the API's prototype.
 
 All changes of one run are made in one undo transaction. Names chosen by the user are never
-overwritten, and neither are types the user gave to a global; names and types API Typer set
-earlier (recorded in the view's metadata) are updated on later runs, and *Remove Annotations...*
-takes them out again.
+overwritten, and neither are types the user gave to a global. Functions named by an export, an ELF
+symbol table, PDB/DWARF debug information or a signature match keep their name, and so do globals
+named by an export, a symbol table or debug information. On a global, API Typer replaces only an
+address-derived default name such as `data_140006010`. Names and types API Typer set earlier
+(recorded in the view's metadata) are updated on later runs, and *Remove Annotations...* takes them
+out again.
 
 ### Recognised APIs
 
@@ -49,50 +49,63 @@ functions* setting (see below).
 
 ### How names and modules are found
 
-- **Names** come from string constants: NUL-terminated ASCII or UTF-16 strings, `ANSI_STRING` /
-  `UNICODE_STRING` structures (static, filled by `RtlInit*String`, or filled field by field on the
-  stack as `RTL_CONSTANT_STRING` does), constant `CFString`s, **stack strings** built byte by byte or
-  dword by dword (confidence x0.95), pointers to strings stored in initialised data (x0.8), string
-  literals that Binary Ninja shows as constant data, and **name tables walked in a loop**
-  (`for (i = 0; names[i]; i++) slots[i] = GetProcAddress(h, names[i]);`, parallel arrays or
-  `{name, &slot}` records): every name of the table is resolved and its slot named (x0.85). A name
-  that does not look like an export name (control characters, spaces, non-ASCII, no letter) is
-  reported as unresolved instead of being applied.
-- **Hashes**: a resolver declared with `role=hash` identifies the API by a hash of its name; the
-  constant is matched (x0.9) against the export names of the view's own type libraries (the modules
-  the binary imports) and of 33 common platform libraries: `kernel32`, `kernelbase`, `ntdll`,
-  `user32`, `advapi32`, `ws2_32`, `wininet`, `winhttp`, `shell32`, `shlwapi`, `ole32`, `oleaut32`,
-  `crypt32`, `bcrypt`, `psapi`, `dbghelp`, `iphlpapi`, `urlmon`, `msvcrt`, `ucrtbase`, `secur32`,
-  `netapi32`, `wtsapi32`, `version`, `gdi32`, `rpcrt4`, `sechost`, `dnsapi`, `userenv`, `mpr`,
-  `libc.so.6`, `libdl.so.2` and `libSystem.B.dylib`. Exports of other libraries (`amsi.dll`,
-  `dbgcore.dll`, `ntoskrnl.exe`, ...) are only matched once the *Hash libraries* setting names them
-  (`*` searches every type library of the platform, up to 512; the report warns when the platform has
-  more). The report names the libraries searched.
-  Algorithms:
-  `ror13`, `ror13_nul`, `ror7`, `ror13_module` (Metasploit `block_api`), `crc32`, `djb2`,
-  `djb2_xor`, `sdbm`, `fnv1_32`, `fnv1a_32`, `fnv1a_64`, `jenkins`; variations `case=upper|lower`,
-  `wide=yes` (hash the UTF-16 name), `seed=` and `xor=` (a key the sample XORs its constants with); a
-  separate module-hash argument (`module_hash=`) selects the module.
-- **Ordinals**: `GetProcAddress(h, (LPCSTR)115)` and `LdrGetProcedureAddress(h, NULL, 115, ...)`.
-  Ordinals are named from the *Additional ordinal names* file, then from the `ordinals` metadata of
-  the view's and the platform's type libraries where Binary Ninja provides it (x0.9); no ordinal
-  tables are bundled (see *Limitations*). Ordinals resolved in the main module
-  (`GetModuleHandle(NULL)`) are named from the binary's own exports. An ordinal without a known name
-  becomes `Ordinal_<module>_<n>` with a confidence of at most 0.5, so at the default *Minimum
-  confidence* (0.6) it is only reported, not applied.
-- **Modules** are traced from loader calls to the resolver: through call results, global variables,
-  fields of context structures (`ctx->hK32 = LoadLibraryA(...)`, also across the init functions a
-  caller passes the same object to), local variables and out-parameters (`LdrLoadDll(..., &h)`,
-  `GetModuleHandleExA(..., &h)`, also when the handle is copied elsewhere afterwards). When a handle
-  or a counted string is written on several paths, the control-flow graph decides which writes reach
-  the call: different modules reaching it make the module ambiguous (x0.85) instead of picking one.
-  `GetModuleHandleExA` with `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` is treated as an unknown module.
-  `dlsym` pseudo-handles are understood: `RTLD_DEFAULT` (global symbol scope), `RTLD_NEXT`, and on
-  macOS `RTLD_SELF` and `RTLD_MAIN_ONLY`.
-- **Resolved resolvers**: a pointer resolved to `LoadLibraryA`, `GetProcAddress`, ... (in a global,
-  a structure field, a local or a call result) is itself recognised as that API in a further pass,
-  so bootstrap chains such as `api->pGetProcAddress(api->pLoadLibraryA("user32.dll"), "MessageBoxA")`
-  resolve.
+#### Names
+
+API names come from string constants: NUL-terminated ASCII or UTF-16 strings, `ANSI_STRING` /
+`UNICODE_STRING` structures (static, filled by `RtlInit*String`, or filled field by field on the
+stack as `RTL_CONSTANT_STRING` does), constant `CFString`s, stack strings built byte by byte or
+dword by dword (confidence x0.95), pointers to strings stored in initialised data (x0.8), string
+literals that Binary Ninja shows as constant data, and name tables walked in a loop
+(`for (i = 0; names[i]; i++) slots[i] = GetProcAddress(h, names[i]);`, parallel arrays or
+`{name, &slot}` records). In a table loop every name of the table is resolved and its slot named
+(x0.85). A name that does not look like an export name (control characters, spaces, non-ASCII, no
+letter) is reported as unresolved instead of being applied.
+
+#### Hashes
+
+A resolver declared with `role=hash` identifies the API by a hash of its name. The constant is
+matched (x0.9) against the export names of the view's own type libraries (the modules the binary
+imports) and of 33 common platform libraries: `kernel32`, `kernelbase`, `ntdll`, `user32`,
+`advapi32`, `ws2_32`, `wininet`, `winhttp`, `shell32`, `shlwapi`, `ole32`, `oleaut32`, `crypt32`,
+`bcrypt`, `psapi`, `dbghelp`, `iphlpapi`, `urlmon`, `msvcrt`, `ucrtbase`, `secur32`, `netapi32`,
+`wtsapi32`, `version`, `gdi32`, `rpcrt4`, `sechost`, `dnsapi`, `userenv`, `mpr`, `libc.so.6`,
+`libdl.so.2` and `libSystem.B.dylib`. Exports of other libraries (`amsi.dll`, `dbgcore.dll`,
+`ntoskrnl.exe`, ...) are only matched once the *Hash libraries* setting names them (`*` searches every
+type library of the platform, up to 512; the report warns when the platform has more). The report
+names the libraries searched.
+
+The hash algorithms are `ror13`, `ror13_nul`, `ror7`, `ror13_module` (Metasploit `block_api`),
+`crc32`, `djb2`, `djb2_xor`, `sdbm`, `fnv1_32`, `fnv1a_32`, `fnv1a_64` and `jenkins`, with the
+variations `case=upper|lower`, `wide=yes` (hash the UTF-16 name), `seed=` and `xor=` (a key the
+sample XORs its constants with). A separate module-hash argument (`module_hash=`) selects the module.
+
+#### Ordinals
+
+`GetProcAddress(h, (LPCSTR)115)` and `LdrGetProcedureAddress(h, NULL, 115, ...)` resolve by ordinal.
+Ordinals are named from the *Additional ordinal names* file, then from the `ordinals` metadata of
+the view's and the platform's type libraries where Binary Ninja provides it (x0.9); no ordinal
+tables are bundled (see *Limitations*). Ordinals resolved in the main module
+(`GetModuleHandle(NULL)`) are named from the binary's own exports. An ordinal without a known name
+becomes `Ordinal_<module>_<n>` with a confidence of at most 0.5, too low to be applied at the
+default *Minimum confidence* of 0.6.
+
+#### Modules
+
+Module handles are traced from loader calls to the resolver: through call results, global variables,
+fields of context structures (`ctx->hK32 = LoadLibraryA(...)`, also across the init functions a
+caller passes the same object to), local variables and out-parameters (`LdrLoadDll(..., &h)`,
+`GetModuleHandleExA(..., &h)`, also when the handle is copied elsewhere afterwards). When a handle
+or a counted string is written on several paths, the control-flow graph decides which writes reach
+the call. If different modules reach it, the module is ambiguous (x0.85); API Typer does not pick
+one. `GetModuleHandleExA` with `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` is treated as an unknown
+module. `dlsym` pseudo-handles are understood: `RTLD_DEFAULT` (global symbol scope), `RTLD_NEXT`,
+and on macOS `RTLD_SELF` and `RTLD_MAIN_ONLY`.
+
+#### Resolved resolvers
+
+A pointer resolved to `LoadLibraryA`, `GetProcAddress`, ... (in a global, a structure field, a
+local or a call result) is itself recognised as that API in a further pass, so bootstrap chains such
+as `api->pGetProcAddress(api->pLoadLibraryA("user32.dll"), "MessageBoxA")` resolve.
 
 ### Wrapper functions
 
@@ -110,8 +123,8 @@ A function that passes one of its own parameters to a resolver as the API name (
   with a single resolver call) and loader wrappers / handle getters around `LoadLibrary`/`GetModuleHandle`;
 - wrappers of wrappers, level by level, up to the *Maximum wrapper depth* setting (default 4).
 
-**Lazy-binding stubs** (`static FARPROC p; if (!p) p = GetProcAddress(k32, "X"); return p(args);`)
-are reported separately and renamed `X_stub` with `X`'s prototype (with *Rename wrapper and stub
+A lazy-binding stub (`static FARPROC p; if (!p) p = GetProcAddress(k32, "X"); return p(args);`) is
+reported separately and renamed `X_stub` with `X`'s prototype (with *Rename wrapper and stub
 functions* on; when it is off, wrappers and stubs are only commented).
 
 When the whole binary is scanned, the scan starts at the functions that reference a resolution API
@@ -148,21 +161,20 @@ to the object, so that the decompiler shows `ctx->VirtualAlloc(...)`.
 
 ## Installation
 
-- **Extension Manager:** `Plugins > Manage Extensions`, search for `API Typer` and install it (once it
-  is listed there).
-- **Manually:** clone or unpack this repository into the Binary Ninja user plugin folder
-  (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+Install API Typer from the Extension Manager (`Plugins > Manage Extensions`, search for `API Typer`),
+or clone or unpack this repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
-  ```
-  git clone https://github.com/y637F9QQ2x/api-typer
-  ```
+```
+git clone https://github.com/y637F9QQ2x/api-typer
+```
 
 Requires Binary Ninja build 10601 or newer with Python 3. There are no Python dependencies outside the
 standard library.
 
 ## Commands
 
-All commands are in the **Plugins > API Typer** menu (and in the right-click menu where they apply).
+All commands are in the `Plugins > API Typer` menu (and in the right-click menu where they apply).
 Their work runs in a background task that can be cancelled in the status bar (their dialogs are shown
 on the main thread); one task works on a view at a time, and a command started while another one works
 on the same view is refused with a message.
@@ -171,18 +183,22 @@ on the same view is refused with a message.
 |---|---|
 | Plugins > API Typer > Resolve APIs | Scan the binary (after Binary Ninja's analysis has finished), apply the results and show a report. Waiting for the analysis and annotating show progress and can be cancelled; a cancelled annotation pass keeps what it applied (still one undo step), marks the other resolutions `not applied (cancelled)` and says so in the report. |
 | Plugins > API Typer > Resolve APIs in Current Function | The same for the calls in one function. Its callees are scanned too (up to the wrapper depth) so that wrappers it calls are recognised; its own call sites are annotated, and so are the wrappers they go through (comments, names). The stored results of earlier runs are updated with this function's entries, not replaced. |
-| Plugins > API Typer > Name Pointer as API... | Fuzzy-search an API (`valloc` finds `VirtualAlloc`) and apply its name and prototype. On data the pointer slot is named; on an instruction the global it calls through, loads or stores, the variable it calls through or assigns, or -- for a call through a computed pointer -- the call's type. Code bytes are never turned into data. The choices show the module (`VirtualAlloc  (kernel32.dll)`), and the prototype comes from that module. |
+| Plugins > API Typer > Name Pointer as API... | Fuzzy-search an API (`valloc` finds `VirtualAlloc`) and apply its name and prototype. On data the pointer slot is named; on an instruction the global it calls through, loads or stores, the variable it calls through or assigns, or, for a call through a computed pointer, the call's type. Code bytes are never turned into data. The choices show the module (`VirtualAlloc  (kernel32.dll)`), and the prototype comes from that module. |
 | Plugins > API Typer > Treat Function as Resolver... | Declare the current function as a resolver by name (like `GetProcAddress`), by hash, or as a module loader: answer which arguments hold the name/hash and the module, and the entry is added to *Additional resolver functions* for this file (bound to the function's address, so a later rename does not break it; a function name longer than 256 characters is written as `sub_<address>`). Offers to run *Resolve APIs* right away. |
 | Plugins > API Typer > Show Last Report | Show the results stored in the view: the same report as after the run, with its warnings (an incomplete scan, the round or time limits), its advice and its pointer tables (grouped with that run's table settings and merged objects). After *Resolve APIs in Current Function* the stored results combine the runs. |
 | Plugins > API Typer > Export Results... | Save the stored results as JSON (to apply them elsewhere; the default name is `<binary>.api-typer.json`) or, with a `.csv` name, as a table (call site, function, module, API, confidence, destination, resolver, result, notes). |
 | Plugins > API Typer > Apply Results from File... | Apply resolutions from such a JSON file. The file records the binary it was made for (SHA-256, size, image base): a file made for another binary is only applied after an explicit Yes, a rebased copy of the same binary is relocated by the base difference, and every import asks for confirmation. The report of the applied resolutions follows; the entries are merged into the stored results. |
 | Plugins > API Typer > Remove Annotations... | Remove the comments, names, types, call types, structure types and tags that API Typer added (one undo step, after a confirmation). Names and types changed by the user since are kept: names are compared by text, and the types of globals, variables, parameters, call sites and structures with a fingerprint recorded when API Typer set them (records of earlier builds have no fingerprint: there the types of globals and structures are compared by kind, variables and parameters by name only, and call types are reset). Prototypes given to stub functions stay (Binary Ninja cannot restore the previous function type). The stored results stay available. |
 
+*Name Pointer as API...* ranks its choices by exact match, then case-insensitive match, then same API
+family (`CreateFile` ~ `CreateFileW`, `ZwClose` ~ `NtClose`, `_sprintf@8` ~ `sprintf`), then
+subsequence matches scored by word-start and contiguity bonuses with a length penalty.
+
 ### The report
 
 Call sites, functions and global destinations are links (`binaryninja://?expr=...`): a click
 navigates to them. The resolutions are split into the ones *written into the view* and the ones
-*reported only*, and the **Result** column says what happened to each row: `named global X`,
+*reported only*, and the *Result* column says what happened to each row: `named global X`,
 `named variable X`, `applied as api_struct_....X`, `user name kept (...)`, `name from the binary
 kept (...)` (an export, debug-information or symbol-table name on a global), `below the confidence
 threshold (...)`, `comment only (...)` with the reason, `destination not found (...)`, or an error.
@@ -191,13 +207,8 @@ calls with the reason, possible custom resolvers, and functions that could not b
 Ninja skipped them, no IL). Warnings say when a run was incomplete (the 20,000-function limit, the
 250,000-call-site limit, the 6-round widening limit, the work and time limits of the custom-resolver
 search, a function with more MLIL instructions than are scanned, a limit on symbols, code references,
-type libraries or export names, or an annotation pass that was cancelled).
-When the binary calls no
+type libraries or export names, or an annotation pass that was cancelled). When the binary calls no
 known resolution API, the report says so and explains how to declare the binary's own resolver.
-
-Fuzzy ranking: exact match, then case-insensitive match, then same API family (`CreateFile` ~
-`CreateFileW`, `ZwClose` ~ `NtClose`, `_sprintf@8` ~ `sprintf`), then subsequence matches scored by
-word-start and contiguity bonuses with a length penalty.
 
 ## Settings
 
@@ -261,11 +272,10 @@ function's current name or symbol (rename an auto-named `sub_401000` first, or b
   with the control-flow graph.
 - A whole-binary run stops collecting call sites at 250,000 (the report says so) and resolves the ones
   collected.
-- No ordinal tables are bundled. An ordinal gets a name only from the *Additional ordinal names*
-  file, from the `ordinals` metadata of Binary Ninja's type libraries or from the binary's own
-  exports; any other ordinal is reported as `Ordinal_<module>_<n>`. Earlier releases carried tables
-  taken from the export directories of Windows DLLs; they were removed because the licence status of
-  data extracted from those files is uncertain. A user file can supply such names where needed.
+- No ordinal tables are bundled, because the license status of names extracted from the export
+  directories of Windows DLLs is uncertain. An ordinal gets a name only from the *Additional ordinal
+  names* file, from the `ordinals` metadata of Binary Ninja's type libraries or from the binary's own
+  exports; any other ordinal is reported as `Ordinal_<module>_<n>`.
 - For the same reason no list of export forwarders is bundled: a `kernel32` export that Windows
   forwards to `ntdll` (`HeapAlloc` and `RtlAllocateHeap`, for example) counts as a different API from
   its target. Only the `Zw*` / `Nt*` pairs, which Microsoft documents as the same routines, are treated
