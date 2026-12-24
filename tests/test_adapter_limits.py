@@ -10,7 +10,7 @@ from api_typer import bn_adapter as adapter
 from api_typer import plugin
 from api_typer.core.serialize import loads
 from test_adapter import basic_pe
-from test_adapter_review import hash_pe
+from test_adapter_heuristics import hash_pe
 from test_plugin import registered  # noqa: F401  (fixture)
 from views import FakePE
 

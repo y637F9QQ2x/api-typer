@@ -925,7 +925,7 @@ def test_wrapper_with_two_identical_forwarding_calls(blob):
     assert engine(blob).resolve(stored, [facts]).wrappers[0].returns is False
 
 
-# --------------------------------------------------------------------------- limits and cancellation (review fixes)
+# --------------------------------------------------------------------------- limits and cancellation
 
 
 def test_a_name_table_longer_than_the_element_cap_is_reported():

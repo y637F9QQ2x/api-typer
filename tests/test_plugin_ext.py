@@ -15,7 +15,7 @@ from api_typer import plugin
 from api_typer.core.models import Dest, ResolvedAPI
 from api_typer.core.serialize import MAX_META_TEXT, ResultDocument, dump_document, loads
 from test_adapter import basic_pe
-from test_adapter_review import unreadable_results
+from test_adapter_heuristics import unreadable_results
 from test_plugin import finished, registered, set_setting  # noqa: F401  (fixture)
 from views import FakePE
 
@@ -590,7 +590,7 @@ def test_cancelling_an_import_before_it_applies_changes_nothing(registered, tmp_
     assert any("cancelled; nothing was applied" in text for _level, text, _logger in bn.LOG)
 
 
-# --------------------------------------------------------------------------- review fixes
+# --------------------------------------------------------------------------- task guard and unreadable inputs
 
 
 class _CoreFile:
